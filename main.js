@@ -1610,6 +1610,7 @@ function redact(value) {
   const clean = (s) => String(s).replace(/(Bearer\s+)[\w.~+\/=:-]+/gi, '$1[REDACTED]')
     .replace(/([?&](?:token|access_token|api_key|key|signature|sign|policy|auth|wsSecret|wsTime|deadline|expires|x-amz-[\w-]+)=)[^&\s"<>]+/gi, '$1[REDACTED]')
     .replace(/((?:authorization|cookie|api[_-]?key|access[_-]?token)\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
+    .replace(/("(?:authorization|cookie|password|secret|token|api[_-]?key|access[_-]?token)"\s*:\s*")[^"]*/gi, '$1[REDACTED]')
   if (typeof value === 'string') return clean(value)
   if (Array.isArray(value)) return value.map(redact)
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, /^(?:authorization|cookie|password|secret|token|api[_-]?key|access[_-]?token)$/i.test(k) ? '[REDACTED]' : redact(v)]))
@@ -1619,18 +1620,132 @@ function taskSnapshot(it) {
   const { controller, cancelPromise, ...saved } = it
   return JSON.parse(JSON.stringify(saved))
 }
+// ── 运行日志与存盘体积(2.5.1)──────────────────────────────────────────────────
+// 插件数据每次都整份保存。网页 / 设备页上整份 JSON 会被传给宿主,上限 1 MB;2.5.0 每个流式片段记一条、每次停顿就整份重传,
+// 一个任务的日志就有 88 万字,超了就一直被拒(413)、一直重传。所以:
+//  - 流式片段(token / reasoning / tool_stream)并进同一条,每个 run 每种最多留 LOG_STREAM_KEEP 字,其余只记字数;
+//  - 单个字段超过 LOG_FIELD_MAX 掐头留尾;
+//  - 流式片段不触发保存,其余事件 1 秒防抖;
+//  - 存盘前按宿主收到的字节数估整份大小,超预算先不存旧任务的日志,再不存已移除、已结束的任务(笔记早已落盘);
+//  - 宿主说太大(413 / plugin-data-too-large)时把预算减半重存一次,不再拿同一份去撞。
+const STREAM_EVENTS = new Set(['token', 'reasoning', 'tool_stream'])
+const LOG_STREAM_KEEP = 6000, LOG_FIELD_MAX = 4000, LOG_TASK_CHARS = 300_000, SAVE_BUDGET = 640 * 1024, SAVE_BUDGET_MIN = 64 * 1024
+let saveBudget = SAVE_BUDGET, refusedBytes = Infinity
+const RUNNING = ['parsing', 'transcribing', 'canceling', 'pending']
+/** 合并条目的原文(没打码)只留在内存里:每次并进新片段都从原文整段重新打码,拆在两个片段里的密钥前后两截都盖得住。 */
+const rawStream = new WeakMap()
+function clipDeep(value, note, depth = 0) {
+  if (typeof value === 'string') {
+    if (value.length <= LOG_FIELD_MAX) return value
+    note.clipped = true
+    // 掐过的结果本身不超过上限:读回来再走一遍不会再掐
+    return `${value.slice(0, 2900)}\n…[${value.length - 3900} chars omitted]…\n${value.slice(-1000)}`
+  }
+  if (!value || typeof value !== 'object' || depth > 8) return value
+  if (Array.isArray(value)) return value.map(v => clipDeep(v, note, depth + 1))
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clipDeep(v, note, depth + 1)]))
+}
+/** 每个 run 收到过的最大事件序号:回放(断线重连从 0 开始)时跳过已记的。日志被裁掉、不存了也照样认得。 */
+function seqIndex(logs) {
+  const seen = {}
+  for (const e of logs || []) if (e && typeof e.seq === 'number') { const k = e.runId || ''; seen[k] = Math.max(seen[k] ?? -Infinity, e.seqTo ?? e.seq) }
+  return seen
+}
+/** 日志条目落进任务(已打码、已掐过字段):流式片段并进上一条同 run、同类型(工具参数流还要同一个调用)的。 */
+function appendLog(it, entry, raw = null) {
+  const logs = it.logs ||= []
+  const last = logs.at(-1), delta = STREAM_EVENTS.has(entry.type) && typeof entry.payload?.delta === 'string' ? entry.payload.delta : null
+  if (delta !== null) {
+    const kept = it.streamKept ||= {}, key = `${entry.runId || ''} ${entry.type}`
+    const take = delta.slice(0, Math.max(0, LOG_STREAM_KEEP - (kept[key] || 0))), omitted = delta.length - take.length
+    kept[key] = (kept[key] || 0) + take.length
+    if (omitted) it.logClipped = true
+    if (last && last.type === entry.type && last.runId === entry.runId && last.payload?.id === entry.payload.id && typeof last.payload?.delta === 'string') {
+      const before = last.payload.delta.length + JSON.stringify(last.payload.omittedChars || 0).length
+      const whole = take ? (rawStream.get(last) ?? last.payload.delta) + (raw ?? take).slice(0, take.length) : null
+      if (whole !== null) rawStream.set(last, whole)
+      last.payload = { ...last.payload, delta: whole !== null ? redact(whole) : last.payload.delta, ...(omitted ? { omittedChars: (last.payload.omittedChars || 0) + omitted } : {}) }
+      last.n = (last.n || 1) + 1
+      if (typeof entry.seq === 'number') last.seqTo = entry.seq
+      it.logChars = (it.logChars || 0) + last.payload.delta.length + JSON.stringify(last.payload.omittedChars || 0).length - before
+      return
+    }
+    entry = { ...entry, payload: { ...entry.payload, delta: take, ...(omitted ? { omittedChars: omitted } : {}) } }
+    if (raw !== null) { const first = raw.slice(0, take.length); rawStream.set(entry, first); entry.payload.delta = redact(first) }
+  }
+  const size = JSON.stringify(entry).length
+  if ((it.logChars || 0) + size <= LOG_TASK_CHARS) { logs.push(entry); it.logChars = (it.logChars || 0) + size }
+  else it.logTruncated = true
+}
+/** 旧版存下的日志(一个片段一条)读回来时按同样的规矩重排一遍。 */
+function compactTaskLogs(task) {
+  const note = { clipped: false }, out = { logs: [], logChars: 0, logTruncated: !!task.logTruncated, logClipped: !!task.logClipped, streamKept: {} }
+  for (const e of Array.isArray(task.logs) ? task.logs : []) if (e && typeof e === 'object') appendLog(out, STREAM_EVENTS.has(e.type) ? e : clipDeep(e, note))
+  return { ...task, ...out, logClipped: out.logClipped || note.clipped, logSeq: task.logSeq || seqIndex(task.logs) }
+}
+const utf8Bytes = (s) => new TextEncoder().encode(s).length
+/** 宿主收到的大小:网页 / 设备页把整份再当字符串包一层 JSON 发出去,所以按两层 JSON 的 UTF-8 字节算。 */
+const savedBytes = (state) => utf8Bytes(JSON.stringify(JSON.stringify(state)))
+function savedState(budget = saveBudget) {
+  const state = { ...runtime, tasks: queue.items.map(taskSnapshot) }
+  if (savedBytes(state) <= budget) return state
+  const running = (t) => RUNNING.includes(t.status), age = (t) => t.endedAt || t.startedAt || 0
+  // 不存某个任务的日志时连回放游标一起不存:读回来以后断线重连还能把这些事件补回来
+  const dropLogs = (task) => { const { logSeq, streamKept, ...rest } = task; return { ...rest, logs: [], logChars: 0, logsDropped: true } }
+  const byAge = (list) => list.sort((x, y) => (!!y.hidden - !!x.hidden) || (age(x) - age(y)))
+  // ① 已结束任务的日志:已移除的在前,其余从旧到新
+  for (const task of byAge(state.tasks.filter(t => !running(t) && t.logs?.length))) {
+    state.tasks = state.tasks.map(t => t === task ? dropLogs(t) : t)
+    if (savedBytes(state) <= budget) return state
+  }
+  // ② 已移除、已结束、笔记确实存好了的任务整条不存(没存成笔记的,这里就是唯一一份,不动)
+  for (const task of byAge(state.tasks.filter(t => t.hidden && !running(t) && t.notePath && !t.saveError))) {
+    state.tasks = state.tasks.filter(t => t !== task)
+    if (savedBytes(state) <= budget) return state
+  }
+  // ③ 最后才是正在跑的任务的日志
+  for (const task of byAge(state.tasks.filter(t => running(t) && t.logs?.length))) {
+    state.tasks = state.tasks.map(t => t === task ? dropLogs(t) : t)
+    if (savedBytes(state) <= budget) return state
+  }
+  return state
+}
+/** 宿主说「太大」→ 下一次用的预算;不是这类错误 / 已经不能再小 → 0。 */
+function sizeRefusal(error) {
+  const tooLarge = error?.code === 'plugin-data-too-large' || /\b413\b|too large|exceeds/i.test(String(error?.message || error || ''))
+  if (!tooLarge) return 0
+  const limit = Number(error?.limitBytes), next = Math.max(SAVE_BUDGET_MIN, Math.min(Math.floor(saveBudget / 2), limit > 0 ? Math.floor(limit * 0.8) : Infinity))
+  return next < saveBudget ? next : 0
+}
+/** 存一次;宿主说太大就记下被拒的大小,之后不小于它的整份不再发(旧页面要整份传完才拒,重发就是白传)。 */
+async function sendState(state) {
+  const bytes = savedBytes(state)
+  if (bytes >= refusedBytes) throw Object.assign(new Error(`Plugin data is still too large to save (${bytes} bytes)`), { code: 'plugin-data-too-large' })
+  try { await ctx.saveData(state); refusedBytes = Infinity }
+  catch (error) { if (sizeRefusal(error) || error?.code === 'plugin-data-too-large') refusedBytes = Math.min(refusedBytes, bytes); throw error }
+}
+async function writeRuntime() {
+  if (runtime.loadFailed) return
+  try { await sendState(savedState()) }
+  catch (error) {
+    const next = sizeRefusal(error)
+    if (!next) throw error
+    saveBudget = next
+    await sendState(savedState())
+  }
+}
 function persistRuntime(immediate = false) {
   if (!ctx.saveData) return Promise.resolve()
   clearTimeout(runtimeTimer)
   const save = () => {
-    runtimeChain = runtimeChain.catch(() => {}).then(() => runtimeReady).then(() => {if(!runtime.loadFailed)return ctx.saveData({ ...runtime, tasks: queue.items.map(taskSnapshot) })}).catch(e => {
+    runtimeChain = runtimeChain.catch(() => {}).then(() => runtimeReady).then(writeRuntime).catch(e => {
       for (const it of queue.items) it.logSaveError = String(e?.message || e)
       bus.emit({ type: 'queue' })
     })
     return runtimeChain
   }
   if (immediate) return save()
-  runtimeTimer = setTimeout(save, 250)
+  runtimeTimer = setTimeout(save, 1000)
   return Promise.resolve()
 }
 const runtimeReady = Promise.resolve().then(async () => {
@@ -1639,26 +1754,29 @@ const runtimeReady = Promise.resolve().then(async () => {
     runtime = { ...runtime, drafts: { ...(saved.drafts || {}),...runtime.drafts }, presets: [...(saved.presets || []),...runtime.presets] }
     const ids = new Set(queue.items.map(it => it.id))
     for (const task of saved.tasks || []) if (validEntryId(task.id) && !ids.has(task.id)) {
-      queue.items.push({ ...task, plat:parsePlatform(task.url), controller: null, status: ['parsing','transcribing','canceling','pending'].includes(task.status) ? 'interrupted' : task.status })
+      queue.items.push({ ...compactTaskLogs(task), plat:parsePlatform(task.url), controller: null, status: ['parsing','transcribing','canceling','pending'].includes(task.status) ? 'interrupted' : task.status })
     }
   }
   bus.emit({ type: 'queue' })
 }).catch(error => { runtime.loadFailed = true;runtime.loadError=String(error?.message||error);for(const it of queue.items)it.logSaveError=runtime.loadError;bus.emit({type:'queue'}) })
 function logEvent(it, type, payload, runId, seq) {
   if (!it) return
-  it.logs ||= []
-  if (seq != null && it.logs.some(e => e.runId === runId && e.seq === seq)) return
-  const entry = redact({ receivedAt: new Date().toISOString(), type, payload, runId, seq })
-  const size = JSON.stringify(entry).length
-  if ((it.logChars || 0) + size <= 2_000_000) { it.logs.push(entry); it.logChars = (it.logChars || 0) + size }
-  else it.logTruncated = true
-  persistRuntime(); bus.emit({ type: 'log', id: it.id })
+  if (typeof seq === 'number') {
+    const seen = it.logSeq ||= seqIndex(it.logs), key = runId || ''
+    if (seen[key] != null && seq <= seen[key]) return
+    seen[key] = seq
+  }
+  const note = { clipped: false }, raw = STREAM_EVENTS.has(type) && typeof payload?.delta === 'string' ? payload.delta : null
+  appendLog(it, clipDeep(redact({ receivedAt: new Date().toISOString(), type, payload, runId, seq }), note), raw)
+  if (note.clipped) it.logClipped = true
+  if (!STREAM_EVENTS.has(type)) persistRuntime()
+  bus.emit({ type: 'log', id: it.id })
 }
 function logExport(it, raw = false) {
   const events = (it.logs || []).filter(e => raw || !['tool_call','tool_result'].includes(e.type))
   return redact({ version: 1, taskId: it.id, source: it.url, requirements: it.requirements || '', sessionId: it.sessionId,
     runs: it.runs || [], status: it.status, startedAt: it.startedAt, endedAt: it.endedAt, exportedAt: new Date().toISOString(),
-    completeness: { savedRecordsOnly: true, truncated: !!it.logTruncated, storageError: it.logSaveError || '', historyUnavailable: !it.logs?.length }, events })
+    completeness: { savedRecordsOnly: true, truncated: !!(it.logTruncated || it.logClipped || it.logsDropped), storageError: it.logSaveError || '', historyUnavailable: !it.logs?.length }, events })
 }
 function logText(it, raw = false) {
   const data = logExport(it, raw)
@@ -1810,10 +1928,12 @@ async function qRun(it, reconnect = false) {
   qEmit()
   const onStage = (pct,key,vars,st) => {
     it.progress = Math.max(it.progress,pct)
+    const before = `${it.status} ${it.progressKey} ${JSON.stringify(it.progressVars)}`
     if (key && (it.progressKey !== key || JSON.stringify(it.progressVars) !== JSON.stringify(vars || null))) logEvent(it,'stage',{ key,vars })
     if (key) { it.progressKey=key; it.progressVars=vars || null }
     if (st && !it.cancelRequested && !['completed','error'].includes(it.status)) it.status=st
-    qEmit()
+    // 流式片段每来一个都走到这里:只有阶段或状态变了才存,光是进度条往前走只刷新界面
+    if (`${it.status} ${it.progressKey} ${JSON.stringify(it.progressVars)}` !== before) qEmit(); else bus.emit({ type: 'queue' })
   }
   const onTick = full => { const p=parseAgentOutput(full); it.summary=p.summary || full; bus.emit({ type:'run-delta',id:it.id }) }
   // 插件脚本入口(没有 shell 的引擎):脚本只能读写账号文件夹,素材不落盘;转写在同一轮里由引擎的 transcribe_audio 做 ——
@@ -3656,7 +3776,7 @@ const offLocaleTop = ctx.subscribeLocale ? ctx.subscribeLocale(() => {
 }) : null
 
 if (globalThis.__BLUEBIRD_TEST__) {
-  Object.assign(globalThis.__BLUEBIRD_TEST__, { mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
+  Object.assign(globalThis.__BLUEBIRD_TEST__, { mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, savedState, savedBytes, compactTaskLogs, sizeRefusal, appendLog, LOG_STREAM_KEEP, SAVE_BUDGET, getSaveBudget: () => saveBudget, setSaveBudget: (n) => { saveBudget = n; refusedBytes = Infinity }, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
   Object.assign(globalThis.__BLUEBIRD_TEST__, { isLoginWall, isBiliHost, isLocalEngine, relDate, bareUrl, needsYou, isRunning, queue, bus, inline, renderMarkdown, linkifyTimestamps, safeHref, deriveTitle, sanitizeFileName, today, parsePlatform, isMusic, openNotePath, stripPreamble, mediaSaveDir, assetVaultRel, archivedAssetUrl, getCfg, engineError, engineHeaders, scriptMode, scriptTask, runAgent, asrTranscribeFile, saveLink, loadEntry, readIndex, httpLink, bookmarkDetailMarkup, extractUrl, isSupported, parseAgentOutput, fmtTime, parseTs, toSRT, toTXT, toObsidian, onColorOf, readableOn, contrast, folderRoot, stageOf, stageText, countWords, wordState, STEPS, queue, qAdd, qCancel, qRemove, qClearDone, qStageText, qErrText, snapshotStage, restoreStage, ensureWorkFolder, MSG, L, t, badge, platLabel, tplLabel, detailLabel, fmtDate, mirrorLinkMode, MODE_FILE })
 }
 
