@@ -1,10 +1,10 @@
 ## 2.5.1 — 2026-12-08
 
-- Run logs no longer swell the plugin's saved data. Streamed pieces of one run (answer text, reasoning, tool arguments) are kept as one entry, up to 6,000 characters each, and longer fields keep their start and end. A real task log went from 884,221 to 64,664 characters, and the saved data from 1.04 MB to 91 KB as sent.
+- Run logs no longer swell the plugin's saved data. Streamed pieces of one run (answer text, reasoning, tool arguments) are kept as one entry, up to 6,000 characters each, and longer fields keep their start and end. A real task log went from 884,221 to 64,348 characters, and the saved data from 1.04 MB to 90 KB as sent.
 - Saving happens about once a second after a step changes, no longer at every pause in the streamed text. If the saved data would still pass about 640 KB, logs of the oldest tasks are left out first, then removed finished tasks; logs of running tasks and every task's details stay.
 - When the page refuses the saved data as too large, Bluebird retries once with half the size instead of sending the same oversized copy again at every step.
 - Logs saved by earlier versions are shrunk the same way the next time Bluebird starts.
-- 运行日志不再把插件数据撑大。同一次运行里流式来的片段（回答、思考、工具参数）合成一条，每种最多留 6000 字；过长的字段保留开头和结尾。一个真实任务的日志从 884221 字降到 64664 字，存一次传出去的数据从 1.04 MB 降到 91 KB。
+- 运行日志不再把插件数据撑大。同一次运行里流式来的片段（回答、思考、工具参数）合成一条，每种最多留 6000 字；过长的字段保留开头和结尾。一个真实任务的日志从 884221 字降到 64348 字，存一次传出去的数据从 1.04 MB 降到 90 KB。
 - 改成步骤变化后约 1 秒存一次，不再在流式文字每次停顿时都存。整份数据仍会超过约 640 KB 时，先不存最旧任务的日志，再不存已移除的完成任务；正在跑的任务的日志、每个任务的信息都保留。
 - 页面说数据太大拒收时，青鸟把大小减半重存一次，不再每一步都把同一份超大的数据再发一遍。
 - 旧版本存下的日志，下次启动时按同样的规矩缩小。
