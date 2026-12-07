@@ -961,6 +961,83 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
   }finally{globalThis.fetch=fetchBefore;globalThis.window=windowBefore}
 }
 
+// 2.5.1: saved state stays small — stream deltas merge, replays skip, only non-stream events save, legacy logs shrink, bytes stay under budget.
+{
+  const itemsBefore=T.queue.items.splice(0),saveBefore=ctx.saveData,budgetBefore=T.getSaveBudget()
+  const saves=[];ctx.saveData=async data=>{saves.push(structuredClone(data))}
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+  try{
+    // Merge: 1000 reasoning deltas become one entry capped at LOG_STREAM_KEEP; the rest is only counted.
+    const task={id:'00000000-0000-4000-8000-0000000000a1',url:'https://example.com/a',status:'transcribing',logs:[],runs:[]}
+    T.queue.items.push(task)
+    for(let seq=1;seq<=1000;seq++)T.logEvent(task,'reasoning',{delta:'abcdefghij'},'run-a',seq)
+    A.equal(task.logs.length,1)
+    A.equal(task.logs[0].payload.delta.length,T.LOG_STREAM_KEEP)
+    A.equal(task.logs[0].payload.omittedChars,10000-T.LOG_STREAM_KEEP)
+    A.equal(task.logs[0].n,1000);A.equal(task.logs[0].seqTo,1000)
+    // Replay from 0 adds nothing; tool argument streams of different calls stay apart.
+    for(let seq=1;seq<=1000;seq++)T.logEvent(task,'reasoning',{delta:'zzzzzzzzzz'},'run-a',seq)
+    A.equal(task.logs.length,1);A.ok(!task.logs[0].payload.delta.includes('z'))
+    T.logEvent(task,'tool_stream',{id:'c1',name:'run_plugin_script',delta:'{"a":'},'run-a',1001)
+    T.logEvent(task,'tool_stream',{id:'c1',name:'run_plugin_script',delta:'1}'},'run-a',1002)
+    T.logEvent(task,'tool_stream',{id:'c2',name:'run_plugin_script',delta:'{}'},'run-a',1003)
+    A.deepEqual(task.logs.slice(1).map(e=>[e.payload.id,e.payload.delta]),[['c1','{"a":1}'],['c2','{}']])
+    // A secret split across deltas is still redacted once merged.
+    T.logEvent(task,'token',{delta:'Authorization: Bearer abc'},'run-a',1004)
+    T.logEvent(task,'token',{delta:'def123'},'run-a',1005)
+    A.ok(!JSON.stringify(task.logs).includes('abcdef123'))
+    // Long fields keep head and tail.
+    T.logEvent(task,'tool_result',{content:'x'.repeat(20000)+'END'},'run-a',1006)
+    const clipped=task.logs.at(-1).payload.content
+    A.ok(clipped.length<4200&&clipped.endsWith('END')&&clipped.includes('chars omitted'))
+    A.ok(T.logExport(task,true).completeness.truncated)
+    // Stream events never schedule a save; the next other event does (debounced).
+    await sleep(1100);saves.length=0
+    for(let seq=2000;seq<2050;seq++)T.logEvent(task,'token',{delta:'.'},'run-a',seq)
+    await sleep(1100);A.equal(saves.length,0,'stream deltas alone must not save')
+    T.logEvent(task,'stage',{key:'stgSaving'});await sleep(1100)
+    A.equal(saves.length,1,'one debounced save after a non-stream event')
+
+    // Legacy logs (one entry per delta, as 2.5.0 stored them) shrink when read back; replays stay deduplicated.
+    const legacy={id:'00000000-0000-4000-8000-0000000000a2',url:'https://example.com/b',status:'completed',endedAt:1,runs:[{id:'run-b'}],
+      logs:[...Array.from({length:5000},(_,i)=>({receivedAt:'2026-12-07T16:44:24.422Z',type:'reasoning',payload:{delta:'思考'.repeat(5)},runId:'run-b',seq:i+1})),
+        {receivedAt:'2026-12-07T16:45:00.000Z',type:'tool_result',payload:{content:'字'.repeat(30000)},runId:'run-b',seq:5001}]}
+    const before=JSON.stringify(legacy.logs).length,shrunk=T.compactTaskLogs(legacy)
+    A.ok(shrunk.logs.length===2&&JSON.stringify(shrunk.logs).length<before/20,'legacy logs compacted')
+    A.equal(shrunk.logSeq['run-b'],5001)
+    T.logEvent(shrunk,'reasoning',{delta:'again'},'run-b',10);A.equal(shrunk.logs.length,2,'old seq still skipped after compaction')
+
+    // Byte budget: logs of the oldest tasks go first, running tasks and all metadata stay; CJK counts as 3 bytes.
+    T.queue.items.splice(0)
+    const big=(i,status,endedAt,hidden=false)=>({id:'00000000-0000-4000-8000-00000000b0'+String(i).padStart(2,'0'),url:'https://example.com/'+i,status,endedAt,hidden,title:'任务'+i,
+      logs:Array.from({length:30},(_,k)=>({type:'status',payload:{text:'日'.repeat(3000)},runId:'r'+i,seq:k+1})),runs:[]})
+    for(let i=0;i<8;i++)T.queue.items.push(big(i,i===7?'transcribing':'completed',1000+i,i===2))
+    const state=T.savedState()
+    A.ok(T.savedBytes(state)<=T.SAVE_BUDGET,'saved state fits the budget in bytes')
+    A.equal(state.tasks.length,8,'metadata of every task kept')
+    A.ok(state.tasks.find(t=>t.status==='transcribing').logs.length,'running task keeps its logs')
+    A.ok(state.tasks.find(t=>t.hidden).logsDropped,'removed task loses logs first')
+    A.ok(state.tasks.find(t=>t.endedAt===1000).logsDropped,'oldest finished task loses logs')
+    A.ok(T.queue.items.every(t=>t.logs.length===30),'in-memory logs untouched')
+    // Still too big without logs: removed, finished tasks are left out; visible ones never.
+    T.queue.items.splice(0)
+    for(let i=0;i<4;i++)T.queue.items.push({...big(i,'completed',2000+i,i<2),logs:[],summary:'摘'.repeat(90000)})
+    const lean=T.savedState()
+    A.ok(T.savedBytes(lean)<=T.SAVE_BUDGET)
+    A.ok(lean.tasks.every(t=>!t.hidden)&&lean.tasks.length===2)
+
+    // Refusals: the old page's bare 413 and the newer coded error both halve the budget once and retry smaller.
+    A.equal(T.sizeRefusal(new Error('Plugin data HTTP 413')),Math.floor(T.SAVE_BUDGET/2))
+    A.equal(T.sizeRefusal(Object.assign(new Error('Plugin data is 1.2 MB, over the 1 MB limit'),{code:'plugin-data-too-large',limitBytes:400*1024})),Math.floor(400*1024*0.8))
+    A.equal(T.sizeRefusal(new Error('Plugin data HTTP 503')),0)
+    T.queue.items.splice(0);for(let i=0;i<8;i++)T.queue.items.push(big(i,'completed',3000+i))
+    const sizes=[];ctx.saveData=async data=>{const n=T.savedBytes(data);sizes.push(n);if(n>300*1024)throw new Error('Plugin data HTTP 413')}
+    await T.persistRuntime(true)
+    A.equal(sizes.length,2);A.ok(sizes[1]<=T.SAVE_BUDGET/2&&sizes[1]<sizes[0]);A.equal(T.getSaveBudget(),T.SAVE_BUDGET/2)
+    A.ok(T.queue.items.every(t=>!t.logSaveError),'a retried save that fits reports no error')
+  }finally{T.queue.items.splice(0,T.queue.items.length,...itemsBefore);ctx.saveData=saveBefore;T.setSaveBudget(budgetBefore)}
+}
+
 // Legacy diagnostics distinguish unreadable indexes from an empty folder.
 {
  const p='青鸟收藏夹/.bluebird-index.json',before=V.get(p)
