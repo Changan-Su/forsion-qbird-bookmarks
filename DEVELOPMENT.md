@@ -94,7 +94,7 @@ node verify.mjs      # 校验 skill/agent/plugin 契约 + 跑 plugin check.mjs(�
 运行状态(任务队列、草稿、预设)整份存在 `ctx.saveData` 那一份 JSON 里;网页 / 设备页(Unit)上整份不能过 1 MB,超了报 `plugin-data-too-large`。这个上限不提高,青鸟自己少传:
 
 - 2.5.1:流式日志合并、字段掐头留尾、约 640 KB 字节预算(先丢旧任务日志、再丢已移除且已存成笔记的任务)、被拒减半重存一次、同样大小不再发。
-- 2.5.2:一条任务自己的正文(`importText` / `importSegments` = source,`summary` / `data` / `assets` = result)超过 64 KB 就另存,插件数据只留 `spill.<slot> = { store, vault?, paths, chars, hash }`。有 `ctx.storage`(桌面、手机 App)写它的 `tasks/<任务id>-<slot>-<校验>.0.part`;没有(网页)写进任务所在智库的 `<工作文件夹>/.bluebird/tasks/`,每片不超过 30 万字(免费档单个文件 5 MB)。已存成笔记、或重试时交给新任务的不带正文。先写正文再存指针,旧正文等不再指着它的那份存成后才清(智库里改写成空文件:插件删不了点开头的文件)。读回在打开 / 重试 / 重连时,读不回来保留指针并显示原因。
+- 2.5.2:一条任务自己的正文(`importText` / `importSegments` = source,`summary` / `data` / `assets` = result)超过 64 KB 就另存,插件数据只留 `spill.<slot> = { store, vault?, paths, chars, hash }`。有 `ctx.storage`(桌面、手机 App)写它的 `tasks/<任务id>-<slot>-<校验>.0.part`;没有(网页)写进任务所在智库的 `<工作文件夹>/.bluebird/tasks/`,每片不超过 30 万字(免费档单个文件 5 MB)。已存成笔记、或重试时交给新任务的不带正文。先写正文再存指针;不再被指着的正文记进插件数据的 `bodyTrash`(和丢掉指针的那份一起存),24 小时后才清(同一账号开着两个页面时另一个可能还拿着旧指针;智库里清 = 改写成空文件,插件删不了点开头的文件)。有 `ctx.storage` 的宿主启动后把 `tasks/` 里没人指着的片也记进去;智库那边列不出隐藏文件,写完片、还没存指针就崩掉留下的片清不掉(已知)。写片失败隔 1 分钟起翻倍重试,最多 30 分钟。重试只把原文交给新任务,旧任务的结果留着。读回在打开 / 重试 / 重连时,读不回来保留指针并显示原因;结果没读回来时不能手动存成笔记。
 - 回归:`node check.mjs` 里「2.5.2」那一段(重开读回、缺片、篡改指针、重试交接、存成笔记后清掉、写失败不重试、`ctx.storage` 路径)。真页面:仓根 `docs/ToBeImproved/香港公共岛与网页切换方案_2026-11-20/instrument/step3/page-step.mjs`(`E2E_PAGE=1`,server 缺省接内存假对象存储 `fake-s3.mjs`)导入 2.6 MB 字幕、重开页面重试。
 
 ## 边界(v1 刻意不做)

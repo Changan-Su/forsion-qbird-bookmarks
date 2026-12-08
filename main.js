@@ -1749,7 +1749,7 @@ async function sendState(state) {
 // 网页 / 设备页上整份插件数据不能过 1 MB(Unit 的上限,不提高)。导入的字幕(最多 5 MB)、没存成笔记的长结果,一条任务自己就能超过它,
 // 上面那套缩日志的办法管不到。所以:
 //  - 存成了笔记的任务不再带正文:笔记和旁挂的 .bluebird/<id>.json 里都有;
-//  - 别的任务里超过 SPILL_MIN 的正文另存一份:有插件数据文件夹 ctx.storage(桌面、手机)就放它的 tasks/;没有的(网页)放进任务所在
+//  - 别的任务里超过 SPILL_MIN 的正文另存一份(整份仍超预算时,从大到小再另存不小于 SPILL_FLOOR 的):有插件数据文件夹 ctx.storage(桌面、手机)就放它的 tasks/;没有的(网页)放进任务所在
 //    智库、工作文件夹下的 .bluebird/tasks/(点开头,文件树和搜索里看不见),每片不超过 PART_CHARS(免费档单个文件 5 MB)。
 //    插件数据里只留指针(路径、字数、校验)。字段没变就不重写:导入的原文只写一次,结果在任务停下后写一次;
 //  - 先写正文再存指针;不再被指着的正文记进插件数据里的 bodyTrash(和丢掉指针的那份一起存),过 BODY_GRACE_MS 才清
@@ -1757,7 +1757,7 @@ async function sendState(state) {
 //  - 不在启动时读回(网页冷启动时库还没就绪):打开、重试、重连时才读。读不出来就留着指针、说明原因,不当成没有。
 const BODY_SLOTS = ['source', 'result']
 const BODY_FIELDS = { source: ['importText', 'importSegments'], result: ['summary', 'data', 'assets'] }
-const SPILL_MIN = 64 * 1024, PART_CHARS = 300_000, BODY_GRACE_MS = 24 * 3600_000, RETRY_MIN_MS = 60_000, RETRY_MAX_MS = 30 * 60_000
+const SPILL_MIN = 64 * 1024, SPILL_FLOOR = 8 * 1024, PART_CHARS = 300_000, BODY_GRACE_MS = 24 * 3600_000, RETRY_MIN_MS = 60_000, RETRY_MAX_MS = 30 * 60_000, TRASH_MAX = 300
 /** 指针在、正文还没读回来:task → Map(slot → 上次读失败的原因,还没读过是 null) */
 const bodyPending = new WeakMap()
 /** 写出去时那几个字段的值:task → { slot: 值[] };字段换了值就不算写过 */
@@ -1876,8 +1876,11 @@ function restoreBody(it) {
   }
   if (pending.size) bodyPending.set(it, pending)
 }
-/** 存之前:超过 SPILL_MIN、还没另存过的正文写出去。写不成的留在插件数据里(上面那套照样会缩),同样的值不再写。 */
-async function spillBodies() {
+/** 存之前:不小于 min 字节、还没另存过的正文写出去;untilFits = 从大到小写,整份进了预算就停。写不成的留在插件数据里
+ *  (上面那套照样会缩),同样的值隔一阵再试,到时候自己再存一次。返回写出去几份。 */
+let bodyRetryTimer = null
+async function spillBodies(min = SPILL_MIN, untilFits = false) {
+  const todo = []
   for (const it of queue.items) {
     for (const slot of BODY_SLOTS) {
       if (bodyLean(it, slot)) continue
@@ -1886,71 +1889,106 @@ async function spillBodies() {
       const values = bodyValues(it, slot), failed = bodyFailed.get(it)?.[slot]
       if (failed && sameValues(failed.values, values) && Date.now() - failed.at < failed.wait) continue
       const text = bodyText(it, slot)
-      if (text.length * 3 < SPILL_MIN || utf8Bytes(text) < SPILL_MIN) continue
-      const kind = bodyStoreFor(it)
-      if (!kind) continue
-      try {
-        const ref = await writeBody(kind, it, slot, text)
-        if (!sameValues(values, bodyValues(it, slot))) continue // 写的时候变了:这份不算,下次再写
-        it.spill = { ...(it.spill || {}), [slot]: ref }
-        markBody(bodyFresh, it, slot, values)
-      } catch (error) {
-        const wait = failed && sameValues(failed.values, values) ? Math.min(RETRY_MAX_MS, failed.wait * 2) : RETRY_MIN_MS
-        markBody(bodyFailed, it, slot, { values, at: Date.now(), wait })
-        console.warn('[bluebird] could not store a task body', it.id, slot, error)
-      }
+      if (text.length * 3 < min) continue
+      const bytes = utf8Bytes(text)
+      if (bytes >= min && bodyStoreFor(it)) todo.push({ it, slot, values, failed, text, bytes })
     }
   }
+  if (untilFits) todo.sort((a, b) => b.bytes - a.bytes)
+  let n = 0
+  for (const { it, slot, values, failed, text } of todo) {
+    if (untilFits && savedBytes(savedState()) <= saveBudget) break
+    const kind = bodyStoreFor(it)
+    if (!kind) continue
+    try {
+      const ref = await writeBody(kind, it, slot, text)
+      if (!sameValues(values, bodyValues(it, slot))) continue // 写的时候变了:这份不算,下次再写
+      it.spill = { ...(it.spill || {}), [slot]: ref }
+      markBody(bodyFresh, it, slot, values); n++
+    } catch (error) {
+      const wait = failed && sameValues(failed.values, values) ? Math.min(RETRY_MAX_MS, failed.wait * 2) : RETRY_MIN_MS
+      markBody(bodyFailed, it, slot, { values, at: Date.now(), wait })
+      clearTimeout(bodyRetryTimer); bodyRetryTimer = setTimeout(() => { if (!pluginDisposed) void persistRuntime() }, wait + 1000)
+      console.warn('[bluebird] could not store a task body', it.id, slot, error)
+    }
+  }
+  return n
 }
 /** 这次要存的插件数据里还指着的正文 */
 function liveBodyKeys() {
   const live = new Set()
-  for (const it of queue.items) for (const slot of BODY_SLOTS) if (keptRef(it, slot)) for (const p of it.spill[slot].paths || []) live.add(bodyKey(it.spill[slot], p))
+  for (const it of queue.items) for (const slot of BODY_SLOTS) if (keptRef(it, slot)) { const ref = it.spill[slot]; for (const p of Array.isArray(ref?.paths) ? ref.paths : []) live.add(bodyKey(ref, p)) }
   return live
 }
-const trashEntry = (k, at) => { const [store, vault, path] = k.split('\n'); return { store, ...(vault ? { vault } : {}), path, at } }
+/** bodyTrash 一条 = 一份正文:{ store, vault?, stem, parts: [片号…], at };at 在这条第一次存成以后才记(存不成就不算时间) */
+const partPath = (e, i) => `${e.stem}.${i}.part`
+const trashKeys = (e) => e.parts.map((i) => bodyKey(e, partPath(e, i)))
 function restoreTrash(list) {
-  return (Array.isArray(list) ? list : []).filter((e) => e && typeof e === 'object' && BODY_STORES[e.store] && bodyPathOk(e, e.path) && Number.isFinite(e.at))
-    .map((e) => ({ store: e.store, ...(e.vault ? { vault: String(e.vault) } : {}), path: e.path, at: e.at }))
+  return (Array.isArray(list) ? list : []).filter((e) => e && typeof e === 'object' && BODY_STORES[e.store] && typeof e.stem === 'string'
+    && Array.isArray(e.parts) && e.parts.length && e.parts.every((i) => Number.isInteger(i) && i >= 0 && i < 10000 && bodyPathOk(e, partPath(e, i))))
+    .map((e) => ({ store: e.store, ...(e.vault ? { vault: String(e.vault) } : {}), stem: e.stem, parts: [...new Set(e.parts)], at: Number.isFinite(e.at) ? e.at : null }))
 }
-/** 存之前:上一份存成的、这次之后写过的,新的一份不再指着 → 记进 bodyTrash(随这份一起存);又被指着的 → 从 bodyTrash 拿掉 */
+/** 按「哪份正文」归拢:同一店、同一智库、去掉片号相同的路径 */
+function groupTrash(keys, at) {
+  const groups = new Map()
+  for (const k of keys) {
+    const [store, vault, path] = k.split('\n'), m = /^(.*)\.(\d{1,4})\.part$/.exec(path)
+    if (!m || !bodyPathOk({ store }, path)) continue
+    const g = `${store}\n${vault}\n${m[1]}`
+    if (!groups.has(g)) groups.set(g, { store, ...(vault ? { vault } : {}), stem: m[1], parts: [], at })
+    groups.get(g).parts.push(Number(m[2]))
+  }
+  return [...groups.values()]
+}
+/** 存之前:上一份存成的、这次之后写过的,新的一份不再指着 → 记进 bodyTrash(随这份一起存);又被指着的片 → 从 bodyTrash 拿掉 */
 function retireBodies(live) {
-  const trash = runtime.bodyTrash.filter((e) => !live.has(bodyKey(e, e.path))), have = new Set(trash.map((e) => bodyKey(e, e.path)))
-  for (const k of new Set([...bodyKnown, ...bodyWritten])) if (!live.has(k) && !have.has(k)) { const e = trashEntry(k, Date.now()); if (bodyPathOk(e, e.path)) trash.push(e) }
-  runtime.bodyTrash = trash.slice(-200)
+  const trash = []
+  for (const e of runtime.bodyTrash) { const parts = e.parts.filter((i) => !live.has(bodyKey(e, partPath(e, i)))); if (parts.length) trash.push({ ...e, parts }) }
+  const have = new Set(trash.flatMap(trashKeys))
+  runtime.bodyTrash = [...trash, ...groupTrash([...new Set([...bodyKnown, ...bodyWritten])].filter((k) => !live.has(k) && !have.has(k)), null)].slice(-TRASH_MAX)
 }
-/** 存成以后:bodyTrash 里放够 BODY_GRACE_MS、这份也没指着的清掉;清不了的(不在那个智库里、写失败)留着下次再清 */
+/** 存成以后:刚存进去的记上时间;放够 BODY_GRACE_MS、这份也没指着的片清掉;清不了的(不在那个智库里、写失败)留着下次再清 */
 async function sweepBodies(live) {
   const keep = [], now = Date.now()
   for (const e of runtime.bodyTrash) {
-    const store = BODY_STORES[e.store]
-    if (live.has(bodyKey(e, e.path)) || !store || !bodyPathOk(e, e.path)) continue
-    if (now - e.at < BODY_GRACE_MS || (e.store === 'vault' ? !store.usable(e.vault) : !store.usable())) { keep.push(e); continue }
-    try { await store.drop(e.path, e.vault) } catch { keep.push(e) }
+    const store = BODY_STORES[e.store], parts = e.parts.filter((i) => !live.has(bodyKey(e, partPath(e, i))) && bodyPathOk(e, partPath(e, i)))
+    if (!store || !parts.length) continue
+    if (e.at == null) { keep.push({ ...e, parts, at: now }); continue }
+    if (now - e.at < BODY_GRACE_MS || (e.store === 'vault' ? !store.usable(e.vault) : !store.usable())) { keep.push({ ...e, parts }); continue }
+    const left = []
+    for (const i of parts) { try { await store.drop(partPath(e, i), e.vault) } catch { left.push(i) } }
+    if (left.length) keep.push({ ...e, parts: left })
   }
   runtime.bodyTrash = keep
 }
-/** 插件数据文件夹里有、谁都没指着、也没记进 bodyTrash 的正文(写完还没来得及存指针就关了):启动后记进 bodyTrash,过期照样清 */
+/** 插件数据文件夹里有、谁都没指着、也没记进 bodyTrash 的正文(写完还没来得及存指针就关了):启动后记进 bodyTrash,
+ *  时间按文件的修改时间算(下次存之前又关掉,再开也不会重新计时) */
 async function adoptStrayBodies() {
   if (!BODY_STORES.storage.usable() || typeof ctx.storage.list !== 'function') return
-  const known = new Set([...bodyKnown, ...runtime.bodyTrash.map((e) => bodyKey(e, e.path))])
+  const known = new Set([...bodyKnown, ...bodyWritten, ...runtime.bodyTrash.flatMap(trashKeys)]), stray = [], mtime = new Map()
   for (const f of await ctx.storage.list('tasks')) {
-    const e = { store: 'storage', path: f.path, at: Date.now() }
-    if (f.kind === 'file' && bodyPathOk(e, f.path) && !known.has(bodyKey(e, f.path)) && !bodyWritten.has(bodyKey(e, f.path))) runtime.bodyTrash.push(e)
+    const k = bodyKey({ store: 'storage' }, f.path)
+    if (f.kind === 'file' && bodyPathOk({ store: 'storage' }, f.path) && !known.has(k)) { stray.push(k); mtime.set(f.path.replace(/\.\d{1,4}\.part$/, ''), Math.min(mtime.get(f.path.replace(/\.\d{1,4}\.part$/, '')) ?? Infinity, Number(f.mtime) || Infinity)) }
   }
+  for (const e of groupTrash(stray, null)) { const at = mtime.get(e.stem); runtime.bodyTrash.push({ ...e, at: Number.isFinite(at) ? at : null }) }
+}
+/** 存之前的最后一步:整份还超预算就从大到小再另存;算出这份指着哪些正文,不再指着的记进 bodyTrash */
+async function prepareState() {
+  if (savedBytes(savedState()) > saveBudget) await spillBodies(SPILL_FLOOR, true)
+  const live = liveBodyKeys()
+  retireBodies(live)
+  return { live, state: savedState() }
 }
 async function writeRuntime() {
   if (runtime.loadFailed) return
   await spillBodies()
-  const live = liveBodyKeys()
-  retireBodies(live)
-  let state = savedState()
+  let { live, state } = await prepareState()
   try { await sendState(state) }
   catch (error) {
     const next = sizeRefusal(error)
     if (!next) throw error
     saveBudget = next
-    state = savedState()
+    ;({ live, state } = await prepareState())
     await sendState(state)
   }
   bodyKnown = live; bodyWritten.clear()
@@ -4033,7 +4071,7 @@ if (globalThis.__BLUEBIRD_TEST__) {
 
 return () => { // 插件停用才断分析
   globalThis.window?.removeEventListener?.('storage', onStorageRequest)
-  pluginDisposed = true; document.removeEventListener?.('click',onDocumentClick,true);_layer?.remove?.();_layer=null;clearTimeout(runtimeTimer); void persistRuntime(true)
+  pluginDisposed = true; document.removeEventListener?.('click',onDocumentClick,true);_layer?.remove?.();_layer=null;clearTimeout(runtimeTimer); clearTimeout(bodyRetryTimer); void persistRuntime(true)
   if (sb && sb.dispose) sb.dispose()
   if (offLocaleTop) offLocaleTop()
   clearInterval(scopeTick)

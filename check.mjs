@@ -1089,7 +1089,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
   const save1=async data=>{const n=T.savedBytes(data);sizes.push(n);if(n>LIMIT)throw tooLarge(n);saved=structuredClone(data)}
   ctx.saveData=save1
   // A second plugin instance on the same vault, as after a page reload: loadData returns what the first one saved.
-  const boots=[]
+  const boots=[],trashPaths=(st)=>(st?.bodyTrash||[]).flatMap(e=>e.parts.map(i=>e.stem+'.'+i+'.part'))
   const boot=(data,extra={})=>{
     const before=globalThis.__BLUEBIRD_TEST__;globalThis.__BLUEBIRD_TEST__={}
     const c={registerView(){},registerCommand(){},registerListSource(){},registerReadiness(){},registerSetting(){},registerStatusItem:()=>({update(){},dispose(){}}),
@@ -1168,7 +1168,8 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     await T.persistRuntime(true)
     const done=saved.tasks.find(t=>t.id===ID)
     A.ok(!done.spill&&done.importText===undefined,'a task saved as a note keeps no body');A.ok(T.bodyLean(task,'source')&&T.bodyLean(task,'result')&&!T.getBodyKnown().size)
-    A.deepEqual(saved.bodyTrash.map(e=>e.path).sort(),[...ref.paths].sort(),'its parts are recorded for cleanup in the same save that drops the pointer')
+    A.deepEqual(trashPaths(saved).sort(),[...ref.paths].sort(),'its parts are recorded for cleanup in the same save that drops the pointer')
+    A.equal(saved.bodyTrash.length,1,'one entry per body');A.equal(saved.bodyTrash[0].at,null,'its clock starts once that save has landed')
     A.ok(ref.paths.every(p=>V.get(p)&&V.get(p).length),'and kept through the grace period (another open page may still hold the pointer)')
     const realNow=Date.now
     try{
@@ -1185,6 +1186,15 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     Object.assign(live,{status:'completed',saveError:'write failed',data:{meta:{title:'v'},segments:Array.from({length:3000},(_,i)=>({start:i,end:i+1,text:'句子'+i}))}})
     await T.persistRuntime(true)
     A.ok(saved.tasks[0].spill.result&&saved.tasks[0].summary===undefined&&saved.tasks[0].data===undefined,'an unsaved result is stored apart')
+    // Many medium results (each under SPILL_MIN) plus a long running summary: the largest are stored apart until the whole fits.
+    T.queue.items.splice(0);sizes.length=0
+    for(let i=0;i<15;i++)T.queue.items.push({id:'00000000-0000-4000-8000-0000000001'+String(i).padStart(2,'0'),url:'https://example.com/m'+i,status:'completed',saveError:'write failed',vault:VAULT.root,workFolder:T.folderRoot(),summary:'中'.repeat(20000+i*10),logs:[],runs:[]})
+    T.queue.items.push({id:'00000000-0000-4000-8000-000000000199',url:'https://example.com/run',status:'transcribing',vault:VAULT.root,workFolder:T.folderRoot(),summary:'长'.repeat(40000),logs:[],runs:[]})
+    await T.persistRuntime(true)
+    A.ok(sizes.length&&sizes.every(n=>n<=T.SAVE_BUDGET),'fits: '+sizes.join(','));A.equal(saved.tasks.length,16,'every task kept')
+    const apart=saved.tasks.filter(t=>t.spill?.result)
+    A.ok(apart.length>0&&apart.length<15,'only as many as needed: '+apart.length);A.equal(saved.tasks.at(-1).summary.length,40000,'the running summary stays whole')
+    A.ok(apart.every(t=>Number(t.id.slice(-2))>=15-apart.length),'largest first')
 
     // Nowhere to put it (writes fail): the body stays in the data, the same body is not tried again, and the 2.5.1 refusal still applies.
     T.queue.items.splice(0);sizes.length=0;let tries=0
@@ -1220,19 +1230,28 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.equal(r6.store,'storage');A.equal(r6.paths.length,1);A.ok(r6.paths[0].startsWith('tasks/'+s6.id+'-source-'));A.equal(r6.vault,undefined)
     A.equal(store.get(r6.paths[0]),JSON.stringify({importText:big}))
     s6.hidden=true;T6.retryTask(s6);const moved=T6.queue.items.at(-1);moved.status='error'
-    await T6.persistRuntime(true);A.deepEqual(saved6.bodyTrash,[],'a body still pointed at by the retry is not up for cleanup')
+    await T6.persistRuntime(true);A.deepEqual(trashPaths(saved6),[],'a body still pointed at by the retry is not up for cleanup')
     moved.status='completed';moved.notePath='Plugins/bluebird/a.md';await T6.persistRuntime(true)
-    A.deepEqual(removed,[]);A.deepEqual(saved6.bodyTrash.map(e=>e.path),[r6.paths[0]])
+    A.deepEqual(removed,[]);A.deepEqual(trashPaths(saved6),[r6.paths[0]])
     const now6=Date.now
     try{Date.now=()=>now6()+T6.BODY_GRACE_MS+1000;await T6.persistRuntime(true)}finally{Date.now=now6}
     A.deepEqual(removed,[r6.paths[0]],'removed once nothing points at it and the grace period has passed');A.equal(store.size,0)
     // A part written just before a crash (never pointed at) is picked up on the next start and cleaned up the same way.
     store.set('tasks/00000000-0000-4000-8000-0000000000e7-source-0123456789abcdef.0.part','orphan');store.set('tasks/notes.txt','not ours')
-    storage.list=async()=>[...store.keys()].map(p=>({name:p.split('/').pop(),path:p,kind:'file',size:1,mtime:0}))
+    const oldTime=Date.now()-3*3600_000
+    storage.list=async()=>[...store.keys()].map(p=>({name:p.split('/').pop(),path:p,kind:'file',size:1,mtime:oldTime}))
     const {T2:T7,c:c7}=boot(saved6,{storage});await T7.runtimeReady;let saved7=null;c7.saveData=async data=>{saved7=structuredClone(data)}
     await new Promise(r=>setTimeout(r,20));await T7.persistRuntime(true)
-    const t7=saved7.bodyTrash.map(e=>e.path)
+    const t7=trashPaths(saved7)
     A.ok(t7.includes('tasks/00000000-0000-4000-8000-0000000000e7-source-0123456789abcdef.0.part')&&!t7.includes('tasks/notes.txt'),'our own stray part is adopted, nothing else: '+t7)
+    A.equal(saved7.bodyTrash.find(e=>e.stem.includes('0000000000e7')).at,oldTime,'its clock is the file time, so restarting does not reset it')
+
+    // A malformed pointer is reported as unreadable and never stops the other tasks from being saved.
+    const odd=structuredClone(saved6);odd.tasks=[{id:'00000000-0000-4000-8000-0000000000e8',url:'local://import',status:'error',spill:{source:{store:'vault',vault:VAULT.root,paths:{},chars:1,hash:'x'}},logs:[],runs:[]},
+      {id:'00000000-0000-4000-8000-0000000000e9',url:'https://example.com/ok',status:'error',summary:'别的任务',logs:[],runs:[]}]
+    const {T2:T8,c:c8}=boot(odd);await T8.runtimeReady;let saved8=null;c8.saveData=async data=>{saved8=structuredClone(data)}
+    A.equal(await T8.ensureBody(T8.queue.items[0]),false);T8.queue.items[1].summary='改过';await T8.persistRuntime(true)
+    A.equal(saved8?.tasks.find(t=>t.id.endsWith('e9')).summary,'改过','the other task is still saved')
 
     // Parts never split a surrogate pair.
     const emoji='😀'.repeat(10);A.equal(T.splitParts(emoji,5).join(''),emoji);A.ok(T.splitParts(emoji,5).every(p=>!/[\ud800-\udbff]$/.test(p)))
