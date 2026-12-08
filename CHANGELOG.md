@@ -9,7 +9,7 @@
 - 页面说数据太大拒收时，青鸟把大小减半重存一次，不再每一步都把同一份超大的数据再发一遍。
 - 旧版本存下的日志，下次启动时按同样的规矩缩小。
 
-## 2.5.0 — 2026-11-25
+## 2.5.0 — 2026-12-07
 
 - Video fetching now also works on engines that have no shell but run a plugin's own bundled scripts. Bluebird runs its fetch script through that entry and, for videos without subtitles, has the engine transcribe the audio in the same task. The host has to declare this; on desktop nothing changes.
 - Bilibili short links (b23.tv) are expanded first, so they get the same handling as full links, including the fallback below.
