@@ -1139,7 +1139,20 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.equal(again.status,'error');A.equal(again.errKey,'bodyUnreadable');A.equal(fetched,0);globalThis.fetch=fetchBefore
     await T3.persistRuntime(true)
     const s3=saved3.tasks.find(t=>t.id===ID),n3=saved3.tasks.find(t=>t.id===again.id)
-    A.ok(!s3.spill&&s3.importText===undefined,'the retried task no longer carries the source');A.deepEqual(n3.spill.source,ref,'the new task does')
+    A.ok(!s3.spill?.source&&s3.importText===undefined,'the retried task no longer carries the source');A.deepEqual(n3.spill.source,ref,'the new task does')
+    // A retry hands over only the source: the old task's own result stays.
+    const keepResult={id:'00000000-0000-4000-8000-0000000000e6',url:'local://import',status:'error',vault:VAULT.root,workFolder:T.folderRoot(),importText:'源'.repeat(10),summary:'可用的结果',logs:[],runs:[]}
+    T3.queue.items.push(keepResult);T3.retryTask(keepResult);T3.queue.items.at(-1).status='error';await T3.persistRuntime(true)
+    A.equal(saved3.tasks.find(t=>t.id===keepResult.id).summary,'可用的结果')
+    // Cancelled while its source is being read: nothing is sent to the engine.
+    let release,reading=false;const slow=new Promise(r=>{release=r});const readBefore=ctx.app.readFile
+    ctx.app.readFile=async p=>{if(p.endsWith('.part')){reading=true;await slow}return readBefore(p)}
+    globalThis.fetch=async()=>{fetched++;throw new Error('no network in this check')}
+    const fresh=T3.retryTask(again)
+    while(!reading)await new Promise(r=>setTimeout(r,5))
+    A.equal(fresh.status,'pending');await T3.qCancel(fresh.id);release();await new Promise(r=>setTimeout(r,50))
+    A.equal(fresh.errKey,'canceled');A.equal(fetched,0,'a task cancelled while reading its source is not sent')
+    ctx.app.readFile=readBefore;globalThis.fetch=fetchBefore
     // Once the part is back, the same pointer reads fine.
     V.set(ref.paths[3],keep);A.ok(await T3.ensureBody(again));A.equal(again.importText,big)
 
@@ -1154,14 +1167,20 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     Object.assign(task,{status:'completed',notePath:T.folderRoot()+'/long.md',entryId:'e-long',saveError:''})
     await T.persistRuntime(true)
     const done=saved.tasks.find(t=>t.id===ID)
-    A.ok(!done.spill&&done.importText===undefined,'a task saved as a note keeps no body');A.ok(ref.paths.every(p=>V.get(p)===''),'its stored parts are emptied')
-    A.ok(T.bodyLean(task)&&!T.getBodyKnown().size)
+    A.ok(!done.spill&&done.importText===undefined,'a task saved as a note keeps no body');A.ok(T.bodyLean(task,'source')&&T.bodyLean(task,'result')&&!T.getBodyKnown().size)
+    A.deepEqual(saved.bodyTrash.map(e=>e.path).sort(),[...ref.paths].sort(),'its parts are recorded for cleanup in the same save that drops the pointer')
+    A.ok(ref.paths.every(p=>V.get(p)&&V.get(p).length),'and kept through the grace period (another open page may still hold the pointer)')
+    const realNow=Date.now
+    try{
+      Date.now=()=>realNow()+T.BODY_GRACE_MS+1000;await T.persistRuntime(true)
+      A.ok(ref.paths.every(p=>V.get(p)===''),'emptied once the grace period has passed');await T.persistRuntime(true);A.deepEqual(saved.bodyTrash,[],'and taken off the list')
+    }finally{Date.now=realNow}
 
     // A running task's streamed summary is clipped in the saved copy, never stored apart.
     T.queue.items.splice(0)
     const live={id:'00000000-0000-4000-8000-0000000000e2',url:'https://example.com/v',status:'transcribing',vault:VAULT.root,workFolder:T.folderRoot(),summary:'长'.repeat(50000),logs:[],runs:[]}
     T.queue.items.push(live);await T.persistRuntime(true)
-    A.equal(saved.tasks[0].summary.length,T.LIVE_SUMMARY_MAX);A.ok(!saved.tasks[0].spill);A.equal(live.summary.length,50000)
+    A.equal(saved.tasks[0].summary.length,50000,'a running task\'s text is saved as it is, as in 2.5.1');A.ok(!saved.tasks[0].spill)
     // When it stops without a saved note, the result is stored apart once.
     Object.assign(live,{status:'completed',saveError:'write failed',data:{meta:{title:'v'},segments:Array.from({length:3000},(_,i)=>({start:i,end:i+1,text:'句子'+i}))}})
     await T.persistRuntime(true)
@@ -1172,7 +1191,10 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     ctx.app.writeFileScoped=async(p,...a)=>{if(p.endsWith('.part')){tries++;throw new Error('HTTP 507')}return scopedBefore(p,...a)}
     const stuck={id:'00000000-0000-4000-8000-0000000000e3',url:'local://import',status:'error',vault:VAULT.root,workFolder:T.folderRoot(),importText:'卡'.repeat(400000),logs:[],runs:[]}
     T.queue.items.push(stuck);await T.persistRuntime(true);await T.persistRuntime(true)
-    A.equal(tries,1,'a failed body write is not repeated for the same body');A.equal(sizes.length,1,'the oversized copy is sent once');A.ok(stuck.logSaveError)
+    A.equal(tries,1,'a failed body write is not repeated at once for the same body');A.equal(sizes.length,1,'the oversized copy is sent once');A.ok(stuck.logSaveError)
+    const nowB=Date.now
+    try{Date.now=()=>nowB()+61_000;await T.persistRuntime(true);A.equal(tries,2,'tried again after a minute')
+      await T.persistRuntime(true);A.equal(tries,2);Date.now=()=>nowB()+61_000+121_000;await T.persistRuntime(true);A.equal(tries,3,'then after two more')}finally{Date.now=nowB}
     ctx.app.writeFileScoped=scopedBefore;T.setSaveBudget(T.SAVE_BUDGET)
 
     // A tampered pointer reaches nothing outside .bluebird/tasks/.
@@ -1185,6 +1207,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     Object.assign(evil,{status:'completed',notePath:'x.md',entryId:'x'});await T5.persistRuntime(true)
     A.equal(V.get('Notes/keep.md'),'mine','a path that is not ours is never emptied')
     A.ok(!T.bodyPathOk({store:'vault'},'Plugins/bluebird/.bluebird/tasks/../../x-source-0000000000000000.0.part'))
+    A.ok(T.bodyPathOk({store:'vault'},'Notes/.archive/.bluebird/tasks/x-source-0000000000000000.0.part'),'a work folder inside a dot folder is fine')
 
     // Hosts with ctx.storage: one file per body in the plugin data folder, removed for real.
     const store=new Map(),removed=[]
@@ -1197,9 +1220,19 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.equal(r6.store,'storage');A.equal(r6.paths.length,1);A.ok(r6.paths[0].startsWith('tasks/'+s6.id+'-source-'));A.equal(r6.vault,undefined)
     A.equal(store.get(r6.paths[0]),JSON.stringify({importText:big}))
     s6.hidden=true;T6.retryTask(s6);const moved=T6.queue.items.at(-1);moved.status='error'
-    await T6.persistRuntime(true);A.deepEqual(removed,[],'a body still pointed at by the retry stays')
+    await T6.persistRuntime(true);A.deepEqual(saved6.bodyTrash,[],'a body still pointed at by the retry is not up for cleanup')
     moved.status='completed';moved.notePath='Plugins/bluebird/a.md';await T6.persistRuntime(true)
-    A.deepEqual(removed,[r6.paths[0]],'removed once nothing points at it');A.equal(store.size,0)
+    A.deepEqual(removed,[]);A.deepEqual(saved6.bodyTrash.map(e=>e.path),[r6.paths[0]])
+    const now6=Date.now
+    try{Date.now=()=>now6()+T6.BODY_GRACE_MS+1000;await T6.persistRuntime(true)}finally{Date.now=now6}
+    A.deepEqual(removed,[r6.paths[0]],'removed once nothing points at it and the grace period has passed');A.equal(store.size,0)
+    // A part written just before a crash (never pointed at) is picked up on the next start and cleaned up the same way.
+    store.set('tasks/00000000-0000-4000-8000-0000000000e7-source-0123456789abcdef.0.part','orphan');store.set('tasks/notes.txt','not ours')
+    storage.list=async()=>[...store.keys()].map(p=>({name:p.split('/').pop(),path:p,kind:'file',size:1,mtime:0}))
+    const {T2:T7,c:c7}=boot(saved6,{storage});await T7.runtimeReady;let saved7=null;c7.saveData=async data=>{saved7=structuredClone(data)}
+    await new Promise(r=>setTimeout(r,20));await T7.persistRuntime(true)
+    const t7=saved7.bodyTrash.map(e=>e.path)
+    A.ok(t7.includes('tasks/00000000-0000-4000-8000-0000000000e7-source-0123456789abcdef.0.part')&&!t7.includes('tasks/notes.txt'),'our own stray part is adopted, nothing else: '+t7)
 
     // Parts never split a surrogate pair.
     const emoji='😀'.repeat(10);A.equal(T.splitParts(emoji,5).join(''),emoji);A.ok(T.splitParts(emoji,5).every(p=>!/[\ud800-\udbff]$/.test(p)))

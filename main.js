@@ -303,6 +303,7 @@ Object.assign(MSG.zh, {
   "bodyMissing": "文件不在了",
   "bodyCorrupt": "文件和记录对不上",
   "bodyElsewhere": "它存在另一个智库或另一台设备上",
+  "bodyStillLoading": "这条任务存着的结果还没读回来，读回来以后才能保存。",
   "hostUpgradeToSave": "请先升级配套桌面端，再保存新收藏；现有收藏仍可阅读和导出。",
   "indexInvalid": "收藏索引无法读取，已停止保存以保护现有资料。",
   "legacyFound": "发现旧资料：{count} 条收藏位于 {folder}。",
@@ -389,6 +390,7 @@ Object.assign(MSG.en, {
   "bodyMissing": "the file is missing",
   "bodyCorrupt": "the file doesn’t match its record",
   "bodyElsewhere": "it’s stored in another vault or on another device",
+  "bodyStillLoading": "This task’s saved result hasn’t been read back yet. You can save it once it has.",
   "hostUpgradeToSave": "Update the companion desktop app before saving new bookmarks. Existing bookmarks remain readable and exportable.",
   "indexInvalid": "The bookmark index could not be read. Saving has stopped to protect existing data.",
   "legacyFound": "Previous data found: {count} bookmarks in {folder}.",
@@ -1611,7 +1613,7 @@ async function removeEntry(id) {
 // 五态 pending/parsing/transcribing/completed/error;串行 FIFO;完成项不自动消失(手动移除/清除已完成)。
 // 模块级 —— 关掉视图队列照跑,回来还在。比原版多一个「取消」(反正有 AbortController)。
 const queue = { items: [], processing: false }
-let runtime = { version: 1, tasks: [], drafts: {}, presets: [] }, runtimeTimer = null, runtimeChain = Promise.resolve(), pluginDisposed = false
+let runtime = { version: 1, tasks: [], drafts: {}, presets: [], bodyTrash: [] }, runtimeTimer = null, runtimeChain = Promise.resolve(), pluginDisposed = false
 const taskScope = () => String(ctx.app.vaultRoot?.() || '')
 const belongsHere = (it) => !it.vault || it.vault === taskScope()
 let observedScope=playbackScope()
@@ -1628,14 +1630,13 @@ function redact(value) {
 }
 function taskSnapshot(it) {
   const { controller, cancelPromise, spill, ...saved } = it
-  // 正文(2.5.2,见「大正文另存」):存成了笔记的不带;另存过、没变的只留指针;正在跑的总结过长就掐
-  const lean = bodyLean(it), refs = {}
+  // 正文(2.5.2,见「大正文另存」):不再需要的不带;另存过、没变的只留指针
+  const refs = {}
   for (const slot of BODY_SLOTS) {
-    const kept = !lean && !!spill?.[slot] && (!!bodyPending.get(it)?.has(slot) || bodyIsFresh(it, slot))
+    const lean = bodyLean(it, slot), kept = keptRef(it, slot)
     if (lean || kept) for (const k of BODY_FIELDS[slot]) delete saved[k]
     if (kept) refs[slot] = spill[slot]
   }
-  if (!lean && RUNNING.includes(it.status) && typeof saved.summary === 'string' && saved.summary.length > LIVE_SUMMARY_MAX) saved.summary = saved.summary.slice(0, LIVE_SUMMARY_MAX)
   const out = JSON.parse(JSON.stringify(saved))
   if (Object.keys(refs).length) out.spill = JSON.parse(JSON.stringify(refs))
   return out
@@ -1751,27 +1752,30 @@ async function sendState(state) {
 //  - 别的任务里超过 SPILL_MIN 的正文另存一份:有插件数据文件夹 ctx.storage(桌面、手机)就放它的 tasks/;没有的(网页)放进任务所在
 //    智库、工作文件夹下的 .bluebird/tasks/(点开头,文件树和搜索里看不见),每片不超过 PART_CHARS(免费档单个文件 5 MB)。
 //    插件数据里只留指针(路径、字数、校验)。字段没变就不重写:导入的原文只写一次,结果在任务停下后写一次;
-//  - 先写正文再存指针;旧正文要等不再指着它的那份插件数据存成以后才清掉(智库里插件删不了点开头的文件,改写成空的);
+//  - 先写正文再存指针;不再被指着的正文记进插件数据里的 bodyTrash(和丢掉指针的那份一起存),过 BODY_GRACE_MS 才清
+//    (同一账号开着两个页面时,另一个页面可能还拿着旧指针再存一次;智库里插件删不了点开头的文件,清 = 改写成空的);
 //  - 不在启动时读回(网页冷启动时库还没就绪):打开、重试、重连时才读。读不出来就留着指针、说明原因,不当成没有。
 const BODY_SLOTS = ['source', 'result']
 const BODY_FIELDS = { source: ['importText', 'importSegments'], result: ['summary', 'data', 'assets'] }
-const SPILL_MIN = 64 * 1024, PART_CHARS = 300_000, LIVE_SUMMARY_MAX = 32_000
+const SPILL_MIN = 64 * 1024, PART_CHARS = 300_000, BODY_GRACE_MS = 24 * 3600_000, RETRY_MIN_MS = 60_000, RETRY_MAX_MS = 30 * 60_000
 /** 指针在、正文还没读回来:task → Map(slot → 上次读失败的原因,还没读过是 null) */
 const bodyPending = new WeakMap()
 /** 写出去时那几个字段的值:task → { slot: 值[] };字段换了值就不算写过 */
 const bodyFresh = new WeakMap()
-/** 同样的值写失败过就不再写(不拿同一份去撞):task → { slot: 值[] } */
+/** 写失败过的:task → { slot: { values, at, wait } };同样的值隔一阵再试(1 分钟起、每次翻倍、最多 30 分钟),不每次存都撞 */
 const bodyFailed = new WeakMap()
-/** 上一份存成的插件数据指着的正文,加上之后写过的;存成新的一份以后,新的一份不再指着的清掉 */
+/** 上一份存成的插件数据指着的正文,加上之后写过的;存的时候新的一份不再指着的记进 runtime.bodyTrash */
 let bodyKnown = new Set()
 const bodyWritten = new Set()
 const savedAsNote = (it) => it.status === 'completed' && !!it.notePath && !it.saveError
-/** 不带正文的任务:已存成笔记,或重试时原文已交给新任务 */
-const bodyLean = (it) => savedAsNote(it) || !!it.bodyMovedTo
+/** 不用再带的正文:已存成笔记的(笔记和旁挂文件里有结果;原文存成笔记以后界面上再也用不到),重试时交给了新任务的原文 */
+const bodyLean = (it, slot) => savedAsNote(it) || (slot === 'source' && !!it.bodyMovedTo)
 const hasImportText = (it) => !!it.importText || !!it.spill?.source
 const bodyValues = (it, slot) => BODY_FIELDS[slot].map((k) => it[k])
 const sameValues = (a, b) => !!a && a.length === b.length && a.every((v, i) => v === b[i])
 const bodyIsFresh = (it, slot) => !!it.spill?.[slot] && sameValues(bodyFresh.get(it)?.[slot], bodyValues(it, slot))
+/** 存的时候留指针的:还要带、另存过,而且没读回来或者读回来以后没变 */
+const keptRef = (it, slot) => !bodyLean(it, slot) && !!it.spill?.[slot] && (!!bodyPending.get(it)?.has(slot) || bodyIsFresh(it, slot))
 function markBody(map, it, slot, values) { const m = map.get(it) || {}; m[slot] = values; map.set(it, m) }
 /** 这一轮重新给出结果:另存的旧结果不用再读回来了 */
 const resultChanged = (it) => { bodyPending.get(it)?.delete('result') }
@@ -1802,7 +1806,7 @@ const BODY_NAME = /^[a-zA-Z0-9_-]{1,128}-(?:source|result)-[0-9a-f]{16}\.\d{1,4}
 function bodyPathOk(ref, p) {
   if (typeof p !== 'string' || !BODY_NAME.test(p.split('/').pop())) return false
   if (ref?.store === 'storage') return /^tasks\/[^/]+$/.test(p)
-  return ref?.store === 'vault' && /^(?:[^/.][^/]*\/)*\.bluebird\/tasks\/[^/]+$/.test(p) && !p.split('/').includes('..')
+  return ref?.store === 'vault' && /^(?:[^/]+\/)*\.bluebird\/tasks\/[^/]+$/.test(p) && !p.split('/').some((seg) => seg === '.' || seg === '..')
 }
 const BODY_STORES = {
   storage: {
@@ -1838,12 +1842,17 @@ async function readBody(ref) {
   if (text.length !== ref.chars || strHash(text) !== ref.hash) throw new Error(t('bodyCorrupt'))
   return text
 }
-/** 读回另存的正文。都读回来了 → true;有读不回来的 → false,指针和原因留着,下次再读。 */
-async function ensureBody(it, slots = BODY_SLOTS) {
+/** 读回另存的正文。都读回来了 → true;有读不回来的 → false,指针和原因留着,下次再读。同一条任务同时只读一遍。 */
+const bodyReading = new WeakMap()
+function ensureBody(it) {
+  if (!bodyPending.get(it)?.size) return Promise.resolve(true)
+  if (!bodyReading.has(it)) bodyReading.set(it, readPendingBody(it).finally(() => bodyReading.delete(it)))
+  return bodyReading.get(it)
+}
+async function readPendingBody(it) {
   const pending = bodyPending.get(it)
-  if (!pending?.size) return true
   let ok = true
-  for (const slot of slots) {
+  for (const slot of BODY_SLOTS) {
     if (!pending.has(slot)) continue
     try {
       const value = JSON.parse(await readBody(it.spill?.[slot]))
@@ -1870,12 +1879,12 @@ function restoreBody(it) {
 /** 存之前:超过 SPILL_MIN、还没另存过的正文写出去。写不成的留在插件数据里(上面那套照样会缩),同样的值不再写。 */
 async function spillBodies() {
   for (const it of queue.items) {
-    if (bodyLean(it)) continue
     for (const slot of BODY_SLOTS) {
+      if (bodyLean(it, slot)) continue
       if (slot === 'result' && RUNNING.includes(it.status)) continue // 还在变
       if (bodyPending.get(it)?.has(slot) || bodyIsFresh(it, slot)) continue
-      const values = bodyValues(it, slot)
-      if (sameValues(bodyFailed.get(it)?.[slot], values)) continue
+      const values = bodyValues(it, slot), failed = bodyFailed.get(it)?.[slot]
+      if (failed && sameValues(failed.values, values) && Date.now() - failed.at < failed.wait) continue
       const text = bodyText(it, slot)
       if (text.length * 3 < SPILL_MIN || utf8Bytes(text) < SPILL_MIN) continue
       const kind = bodyStoreFor(it)
@@ -1885,26 +1894,56 @@ async function spillBodies() {
         if (!sameValues(values, bodyValues(it, slot))) continue // 写的时候变了:这份不算,下次再写
         it.spill = { ...(it.spill || {}), [slot]: ref }
         markBody(bodyFresh, it, slot, values)
-      } catch (error) { markBody(bodyFailed, it, slot, values); console.warn('[bluebird] could not store a task body', it.id, slot, error) }
+      } catch (error) {
+        const wait = failed && sameValues(failed.values, values) ? Math.min(RETRY_MAX_MS, failed.wait * 2) : RETRY_MIN_MS
+        markBody(bodyFailed, it, slot, { values, at: Date.now(), wait })
+        console.warn('[bluebird] could not store a task body', it.id, slot, error)
+      }
     }
   }
 }
-/** 一份插件数据存成以后:它不再指着的(之前指过的、这次之前写过的)清掉;清不了的(不在那个智库里)留到下次。 */
-async function sweepBodies(state) {
+/** 这次要存的插件数据里还指着的正文 */
+function liveBodyKeys() {
   const live = new Set()
-  for (const task of state.tasks || []) for (const ref of Object.values(task.spill || {})) for (const p of Array.isArray(ref?.paths) ? ref.paths : []) live.add(bodyKey(ref, p))
-  const dead = [...new Set([...bodyKnown, ...bodyWritten])].filter((k) => !live.has(k))
-  bodyKnown = live; bodyWritten.clear()
-  for (const k of dead) {
-    const [kind, vault, path] = k.split('\n'), store = BODY_STORES[kind], ref = { store: kind, vault }
-    if (!store || !bodyPathOk(ref, path)) continue
-    if (kind === 'vault' ? !store.usable(vault) : !store.usable()) { bodyWritten.add(k); continue }
-    try { await store.drop(path, vault) } catch { bodyWritten.add(k) }
+  for (const it of queue.items) for (const slot of BODY_SLOTS) if (keptRef(it, slot)) for (const p of it.spill[slot].paths || []) live.add(bodyKey(it.spill[slot], p))
+  return live
+}
+const trashEntry = (k, at) => { const [store, vault, path] = k.split('\n'); return { store, ...(vault ? { vault } : {}), path, at } }
+function restoreTrash(list) {
+  return (Array.isArray(list) ? list : []).filter((e) => e && typeof e === 'object' && BODY_STORES[e.store] && bodyPathOk(e, e.path) && Number.isFinite(e.at))
+    .map((e) => ({ store: e.store, ...(e.vault ? { vault: String(e.vault) } : {}), path: e.path, at: e.at }))
+}
+/** 存之前:上一份存成的、这次之后写过的,新的一份不再指着 → 记进 bodyTrash(随这份一起存);又被指着的 → 从 bodyTrash 拿掉 */
+function retireBodies(live) {
+  const trash = runtime.bodyTrash.filter((e) => !live.has(bodyKey(e, e.path))), have = new Set(trash.map((e) => bodyKey(e, e.path)))
+  for (const k of new Set([...bodyKnown, ...bodyWritten])) if (!live.has(k) && !have.has(k)) { const e = trashEntry(k, Date.now()); if (bodyPathOk(e, e.path)) trash.push(e) }
+  runtime.bodyTrash = trash.slice(-200)
+}
+/** 存成以后:bodyTrash 里放够 BODY_GRACE_MS、这份也没指着的清掉;清不了的(不在那个智库里、写失败)留着下次再清 */
+async function sweepBodies(live) {
+  const keep = [], now = Date.now()
+  for (const e of runtime.bodyTrash) {
+    const store = BODY_STORES[e.store]
+    if (live.has(bodyKey(e, e.path)) || !store || !bodyPathOk(e, e.path)) continue
+    if (now - e.at < BODY_GRACE_MS || (e.store === 'vault' ? !store.usable(e.vault) : !store.usable())) { keep.push(e); continue }
+    try { await store.drop(e.path, e.vault) } catch { keep.push(e) }
+  }
+  runtime.bodyTrash = keep
+}
+/** 插件数据文件夹里有、谁都没指着、也没记进 bodyTrash 的正文(写完还没来得及存指针就关了):启动后记进 bodyTrash,过期照样清 */
+async function adoptStrayBodies() {
+  if (!BODY_STORES.storage.usable() || typeof ctx.storage.list !== 'function') return
+  const known = new Set([...bodyKnown, ...runtime.bodyTrash.map((e) => bodyKey(e, e.path))])
+  for (const f of await ctx.storage.list('tasks')) {
+    const e = { store: 'storage', path: f.path, at: Date.now() }
+    if (f.kind === 'file' && bodyPathOk(e, f.path) && !known.has(bodyKey(e, f.path)) && !bodyWritten.has(bodyKey(e, f.path))) runtime.bodyTrash.push(e)
   }
 }
 async function writeRuntime() {
   if (runtime.loadFailed) return
   await spillBodies()
+  const live = liveBodyKeys()
+  retireBodies(live)
   let state = savedState()
   try { await sendState(state) }
   catch (error) {
@@ -1914,7 +1953,8 @@ async function writeRuntime() {
     state = savedState()
     await sendState(state)
   }
-  await sweepBodies(state).catch(() => {})
+  bodyKnown = live; bodyWritten.clear()
+  await sweepBodies(live).catch(() => {})
 }
 function persistRuntime(immediate = false) {
   if (!ctx.saveData) return Promise.resolve()
@@ -1933,7 +1973,7 @@ function persistRuntime(immediate = false) {
 const runtimeReady = Promise.resolve().then(async () => {
   const saved = await ctx.loadData?.()
   if (saved?.version === 1) {
-    runtime = { ...runtime, drafts: { ...(saved.drafts || {}),...runtime.drafts }, presets: [...(saved.presets || []),...runtime.presets] }
+    runtime = { ...runtime, drafts: { ...(saved.drafts || {}),...runtime.drafts }, presets: [...(saved.presets || []),...runtime.presets], bodyTrash: restoreTrash(saved.bodyTrash) }
     const ids = new Set(queue.items.map(it => it.id))
     for (const task of saved.tasks || []) if (validEntryId(task.id) && !ids.has(task.id)) {
       const it = { ...compactTaskLogs(task), plat:parsePlatform(task.url), controller: null, status: ['parsing','transcribing','canceling','pending'].includes(task.status) ? 'interrupted' : task.status }
@@ -1941,6 +1981,7 @@ const runtimeReady = Promise.resolve().then(async () => {
     }
   }
   bus.emit({ type: 'queue' })
+  void adoptStrayBodies().catch(() => {})
 }).catch(error => { runtime.loadFailed = true;runtime.loadError=String(error?.message||error);for(const it of queue.items)it.logSaveError=runtime.loadError;bus.emit({type:'queue'}) })
 function logEvent(it, type, payload, runId, seq) {
   if (!it) return
@@ -2112,11 +2153,14 @@ async function qReconnect(id) {
 }
 async function qRun(it, reconnect = false) {
   // 另存的原文(2.5.2):新的一轮要先读回来;重连接着那一轮跑,读不回来也照样连
-  if (!await ensureBody(it, ['source']) && !reconnect) {
+  const startStatus = it.status, read = await ensureBody(it)
+  if (!reconnect && it.status !== startStatus) return // 读原文的时候被取消了
+  if (!read && !reconnect && bodyPending.get(it)?.has('source')) {
     Object.assign(it,{ status:'error',errKey:'bodyUnreadable',error:'',endedAt:Date.now() })
     logEvent(it,'failed',{ message:String(bodyError(it)?.message || bodyError(it) || '') }); qEmit(); return
   }
   const cfg = await getCfg(), unavailable = engineError(cfg)
+  if (!reconnect && it.status !== startStatus) return // 取配置的时候被取消了
   if (unavailable) { Object.assign(it,{ status:'error',errKey:unavailable,error:'' }); qEmit(); return }
   if (reconnect && it.runs.at(-1).backendUrl !== cfg.backendUrl) { it.status='interrupted'; it.error=t('errNoEngine'); qEmit(); return }
   it.controller = new AbortController()
@@ -3592,7 +3636,13 @@ function mountAnalyze(el, viewCtx) {
   }
 
   // 当前视图态 → saveEntry 载荷(自动保存在 qRun 里;这里是手动保存/导出存笔记)
-  const currentEntry = () => ({ requirements:view.requirements || '', analysis:view.analysis, id: view.entryId || view.replaceEntry || undefined, kind: view.kind, savedAt: view.savedAt, summaryMarkdown: view.summary, meta: (view.data && view.data.meta) || { platform: view.plat.platform, videoId: view.plat.videoId, videoUrl: view.sourceUrl }, segments: (view.data && view.data.segments) || [], chapters: (view.data && view.data.chapters) || [], tags: (view.data && view.data.tags) || [], sourceUrl: view.sourceUrl, folderId: null, detail: view.detail })
+  const currentEntry = () => {
+    // 另存的结果还没读回来(或读不回来)时不存:存进去的会是空的,任务还会被当成已存成笔记、正文随之清掉
+    const task = view.runId ? qFind(view.runId) : null
+    if (task && bodyPending.get(task)?.has('result')) throw new Error(t('bodyStillLoading'))
+    return currentEntryOf()
+  }
+  const currentEntryOf = () => ({ requirements:view.requirements || '', analysis:view.analysis, id: view.entryId || view.replaceEntry || undefined, kind: view.kind, savedAt: view.savedAt, summaryMarkdown: view.summary, meta: (view.data && view.data.meta) || { platform: view.plat.platform, videoId: view.plat.videoId, videoUrl: view.sourceUrl }, segments: (view.data && view.data.segments) || [], chapters: (view.data && view.data.chapters) || [], tags: (view.data && view.data.tags) || [], sourceUrl: view.sourceUrl, folderId: null, detail: view.detail })
   const markSaved = (r) => {
     view.entryId = r.id; view.notePath = r.notePath
     if (view.runId) { const it = qFind(view.runId); if (it) { it.entryId = r.id; it.notePath = r.notePath;it.status='completed';it.errKey='';it.saveError='';it.endedAt=Date.now();qEmit() } }
@@ -3977,7 +4027,7 @@ const offLocaleTop = ctx.subscribeLocale ? ctx.subscribeLocale(() => {
 }) : null
 
 if (globalThis.__BLUEBIRD_TEST__) {
-  Object.assign(globalThis.__BLUEBIRD_TEST__, { mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, savedState, savedBytes, compactTaskLogs, sizeRefusal, appendLog, LOG_STREAM_KEEP, SAVE_BUDGET, getSaveBudget: () => saveBudget, setSaveBudget: (n) => { saveBudget = n; refusedBytes = Infinity }, spillBodies, sweepBodies, ensureBody, restoreBody, readBody, bodyLean, bodyPending, bodyError, bodyPathOk, splitParts, strHash, retryTask, hasImportText, SPILL_MIN, PART_CHARS, LIVE_SUMMARY_MAX, getBodyKnown: () => bodyKnown, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
+  Object.assign(globalThis.__BLUEBIRD_TEST__, { mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, savedState, savedBytes, compactTaskLogs, sizeRefusal, appendLog, LOG_STREAM_KEEP, SAVE_BUDGET, getSaveBudget: () => saveBudget, setSaveBudget: (n) => { saveBudget = n; refusedBytes = Infinity }, spillBodies, sweepBodies, retireBodies, adoptStrayBodies, getRuntime: () => runtime, ensureBody, restoreBody, readBody, bodyLean, bodyPending, bodyError, bodyPathOk, splitParts, strHash, retryTask, hasImportText, SPILL_MIN, PART_CHARS, BODY_GRACE_MS, getBodyKnown: () => bodyKnown, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
   Object.assign(globalThis.__BLUEBIRD_TEST__, { isLoginWall, isBiliHost, isLocalEngine, relDate, bareUrl, needsYou, isRunning, queue, bus, inline, renderMarkdown, linkifyTimestamps, safeHref, deriveTitle, sanitizeFileName, today, parsePlatform, isMusic, openNotePath, stripPreamble, mediaSaveDir, assetVaultRel, archivedAssetUrl, getCfg, engineError, engineHeaders, scriptMode, scriptTask, runAgent, asrTranscribeFile, saveLink, loadEntry, readIndex, httpLink, bookmarkDetailMarkup, extractUrl, isSupported, parseAgentOutput, fmtTime, parseTs, toSRT, toTXT, toObsidian, onColorOf, readableOn, contrast, folderRoot, stageOf, stageText, countWords, wordState, STEPS, queue, qAdd, qCancel, qRemove, qClearDone, qStageText, qErrText, snapshotStage, restoreStage, ensureWorkFolder, MSG, L, t, badge, platLabel, tplLabel, detailLabel, fmtDate, mirrorLinkMode, MODE_FILE })
 }
 
