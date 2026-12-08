@@ -1,3 +1,14 @@
+## 2.5.2 — 2026-12-08
+
+- On the web page and other hosts with a 1 MB limit on plugin data, a task whose own text is larger than that (an imported subtitle file of up to 5 MB, a long result that was not saved as a note) is now kept. Bluebird stores such text apart and keeps only a pointer in its saved data: in the plugin data folder where the host has one (desktop, the phone app), otherwise in the task's vault under the work folder's hidden `.bluebird/tasks/` folder, in pieces under 1 MB.
+- Tasks already saved as notes no longer keep a copy of their text in the saved data; the note and its record have it.
+- Stored text is read back only when you open, retry or reconnect the task. If it can't be read (for example it hasn't synced yet), the task says so and keeps the pointer; retrying later reads it again. A result that hasn't been read back yet can't be saved as a note, so an empty note never replaces it.
+- Stored text that no task needs any more is cleared a day later, so another open page that still points at it keeps working in the meantime.
+- 网页和其他插件数据有 1 MB 上限的宿主上，单个任务自己的原文超过上限（导入的字幕最多 5 MB、没存成笔记的长结果）时也能存下了。青鸟把这类正文另存，插件数据里只留指针：宿主有插件数据文件夹（桌面、手机 App）就放那里，没有就放进任务所在智库、工作文件夹下隐藏的 `.bluebird/tasks/`，每片不到 1 MB。
+- 已经存成笔记的任务，插件数据里不再另带一份正文；笔记和它的记录里都有。
+- 另存的正文在打开、重试或重连这个任务时才读回来。读不回来（比如还没同步过来）时，任务会说明原因、保留指针，稍后重试会再读一次。结果还没读回来时不能存成笔记，不会拿一篇空笔记顶掉它。
+- 不再有任务用到的另存正文，一天后才清掉；这期间另一个还开着、仍指着它的页面照常能用。
+
 ## 2.5.1 — 2026-12-08
 
 - Run logs no longer swell the plugin's saved data. Streamed pieces of one run (answer text, reasoning, tool arguments) are kept as one entry, up to 6,000 characters each, and longer fields keep their start and end. A real task log went from 884,221 to 64,348 characters, and the saved data from 1.04 MB to 90 KB as sent.

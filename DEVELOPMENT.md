@@ -89,6 +89,15 @@ node verify.mjs      # 校验 skill/agent/plugin 契约 + 跑 plugin check.mjs(�
 
 **平台联网验收 / Live platform checks:** 使用配套桌面构建和隔离 home 验证真实网络取流；保存位置跟随工作文件夹，当前默认 `Plugins/bluebird`。`upgrade.py prod --dry-run` 只预览实际安装目标，不写入安装版。Platform fetching needs a real network run with the paired desktop build and an isolated home; default storage follows the host work folder.
 
+### 插件数据体积(2.5.1 / 2.5.2)
+
+运行状态(任务队列、草稿、预设)整份存在 `ctx.saveData` 那一份 JSON 里;网页 / 设备页(Unit)上整份不能过 1 MB,超了报 `plugin-data-too-large`。这个上限不提高,青鸟自己少传:
+
+- 2.5.1:流式日志合并、字段掐头留尾、约 640 KB 字节预算(先丢旧任务日志、再丢已移除且已存成笔记的任务)、被拒减半重存一次、同样大小不再发。
+- 2.5.2:一条任务自己的正文(`importText` / `importSegments` = source,`summary` / `data` / `assets` = result)超过 64 KB 就另存,插件数据只留 `spill.<slot> = { store, vault?, paths, chars, hash }`。有 `ctx.storage`(桌面、手机 App)写它的 `tasks/<任务id>-<slot>-<校验>.0.part`;没有(网页)写进任务所在智库的 `<工作文件夹>/.bluebird/tasks/`,每片不超过 30 万字(免费档单个文件 5 MB)。已存成笔记、或重试时交给新任务的不带正文。先写正文再存指针;不再被指着的正文记进插件数据的 `bodyTrash`(和丢掉指针的那份一起存),24 小时后才清(同一账号开着两个页面时另一个可能还拿着旧指针;智库里清 = 改写成空文件,插件删不了点开头的文件)。有 `ctx.storage` 的宿主启动后把 `tasks/` 里没人指着的片也记进去;智库那边列不出隐藏文件,写完片、还没存指针就崩掉留下的片清不掉(已知)。写片失败隔 1 分钟起翻倍重试,最多 30 分钟。重试只把原文交给新任务,旧任务的结果留着。读回在打开 / 重试 / 重连时,读不回来保留指针并显示原因;结果没读回来时不能手动存成笔记。
+- 已知:Tangu 引擎拦大输入(桌面也一样):单条消息超过 40 万字直接拒(「消息过长」),估算超过模型上下文窗口的一半也拒(`input_too_large`,窗口封顶 27.2 万 token)。所以超过 1 MB 的导入能存下、能重试,但整理不了;要整理得改成把原文当文件交给 agent,另做。超过 1 MB 的整理结果(长视频逐句转写)照常存成笔记。
+- 回归:`node check.mjs` 里「2.5.2」那一段(重开读回、缺片、篡改指针、重试交接、存成笔记后清掉、写失败退避后再试、`ctx.storage` 路径)。真页面:Forsion 主仓里的页面 e2e(`E2E_PAGE=1`,server 接一份内存假对象存储):导入 2.6 MB 字幕后原文另存、重开页面重试带全文;再让模型回一份约 1.24 MB 的整理结果(9000 段转写),存成笔记、旁挂 json 一段不少,任务随后不留正文。
+
 ## 边界(v1 刻意不做)
 
 - 超长视频的 ASR 分片并发(Bluebird 原有 ffmpeg 切片)未做;原生字幕无此限制。
