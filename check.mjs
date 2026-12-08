@@ -1029,7 +1029,8 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.ok(T.queue.items.every(t=>t.logs.length===30),'in-memory logs untouched')
     // Without logs still too big: removed tasks whose note is saved go before the running task's log; a task without a saved note never goes.
     T.queue.items.splice(0)
-    T.queue.items.push({...big(0,'completed',2000,true,{notePath:'Plugins/bluebird/a.md'}),logs:[],summary:'摘'.repeat(90000)})
+    // (2.5.2: a saved note's summary is no longer saved with the task at all, so the bulk here is a field that always stays.)
+    T.queue.items.push({...big(0,'completed',2000,true,{notePath:'Plugins/bluebird/a.md'}),logs:[],summary:'摘'.repeat(90000),requirements:'要'.repeat(90000)})
     T.queue.items.push({...big(1,'completed',1999,true,{notePath:null,saveError:'write failed'}),logs:[],summary:'摘'.repeat(90000)}) // older: picked first if eligibility were ignored
     T.queue.items.push({...big(2,'completed',2002,false),logs:[],summary:'摘'.repeat(30000)})
     T.queue.items.push(big(3,'transcribing',0,false))
@@ -1037,6 +1038,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.ok(T.savedBytes(lean)<=T.SAVE_BUDGET)
     A.deepEqual(lean.tasks.map(t=>t.title),['任务1','任务2','任务3'],'only the removed task with a saved note is left out')
     A.ok(lean.tasks.find(t=>t.title==='任务3').logs.length,'the running task keeps its log while something else can go')
+    A.equal(lean.tasks.find(t=>t.title==='任务1').summary,'摘'.repeat(90000),'a removed task without a saved note keeps its summary')
 
     // Refusals: the old page's bare 413 and the newer coded error both halve the budget once and retry smaller.
     A.equal(T.sizeRefusal(new Error('Plugin data HTTP 413')),Math.floor(T.SAVE_BUDGET/2))
@@ -1047,7 +1049,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     await T.persistRuntime(true)
     A.equal(sizes.length,2);A.ok(sizes[1]<=T.SAVE_BUDGET/2&&sizes[1]<sizes[0]);A.equal(T.getSaveBudget(),T.SAVE_BUDGET/2)
     A.ok(T.queue.items.every(t=>!t.logSaveError),'a retried save that fits reports no error')
-    // A task too large by itself (a 1.2 MB import): refused once, then the same size is never sent again.
+    // A task too large by itself (a 1.2 MB import) where there is nowhere to store it apart (no vault on the task): refused once, then the same size is never sent again.
     T.setSaveBudget(T.SAVE_BUDGET);sizes.length=0
     T.queue.items.splice(0,T.queue.items.length,{id:'00000000-0000-4000-8000-0000000000c1',url:'https://example.com/i',status:'pending',importText:'字'.repeat(400000),logs:[],runs:[]})
     ctx.saveData=async data=>{sizes.push(T.savedBytes(data));throw new Error('Plugin data HTTP 413')}
@@ -1076,6 +1078,135 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.equal(saves.filter(s=>s.at>marks.from+50&&s.at<marks.to).length,0,'no save while only tokens arrive')
     A.ok(saves.length>0,'the run still saved on stage changes')
   }finally{T.queue.items.splice(0,T.queue.items.length,...itemsBefore);ctx.saveData=saveBefore;T.setSaveBudget(budgetBefore);globalThis.fetch=fetchBefore;globalThis.window=windowBefore}
+}
+
+// 2.5.2: a task's own body (a >1 MB imported subtitle, an unsaved result) is stored apart; the plugin data keeps a pointer.
+// Hosts with ctx.storage put it there; others (the web page) put it in the task's vault under <work folder>/.bluebird/tasks/.
+{
+  const itemsBefore=T.queue.items.splice(0),saveBefore=ctx.saveData,budgetBefore=T.getSaveBudget(),scopedBefore=ctx.app.writeFileScoped
+  const LIMIT=1024*1024,sizes=[];let saved=null
+  const tooLarge=(n)=>Object.assign(new Error('Plugin data is too large'),{code:'plugin-data-too-large',limitBytes:LIMIT,bytes:n})
+  const save1=async data=>{const n=T.savedBytes(data);sizes.push(n);if(n>LIMIT)throw tooLarge(n);saved=structuredClone(data)}
+  ctx.saveData=save1
+  // A second plugin instance on the same vault, as after a page reload: loadData returns what the first one saved.
+  const boots=[]
+  const boot=(data,extra={})=>{
+    const before=globalThis.__BLUEBIRD_TEST__;globalThis.__BLUEBIRD_TEST__={}
+    const c={registerView(){},registerCommand(){},registerListSource(){},registerReadiness(){},registerSetting(){},registerStatusItem:()=>({update(){},dispose(){}}),
+      subscribeLocale:()=>()=>{},notify(){},activity:{log(){}},openView(){},loadData:async()=>structuredClone(data),saveData:async()=>{},
+      app:{notify(){},openFile(){},loadPage(){},vaultRoot:()=>VAULT.root,readFile:(p)=>ctx.app.readFile(p),writeFile:(p,t)=>ctx.app.writeFile(p,t),writeFileScoped:(...a)=>ctx.app.writeFileScoped(...a)},...extra}
+    boots.push(new Function('ctx',src)(c))
+    const T2=globalThis.__BLUEBIRD_TEST__;globalThis.__BLUEBIRD_TEST__=before
+    return {T2,c}
+  }
+  try{
+    const ID='00000000-0000-4000-8000-0000000000e1'
+    const big='1\n00:00:01,000 --> 00:00:02,000\n很长的字幕 subtitle line\n\n'.repeat(40000) // ~2.2M chars, ~3 MB as UTF-8
+    const task={id:ID,url:'local://import',tpl:'summary',detail:'standard',status:'error',errKey:'errAnalyze',vault:VAULT.root,workFolder:T.folderRoot(),
+      importText:big,importTitle:'long.srt',plat:T.parsePlatform('local://import'),logs:[],runs:[],endedAt:1,summary:'',data:null}
+    T.queue.items.push(task)
+    await T.persistRuntime(true)
+    A.ok(saved&&sizes.every(n=>n<=T.SAVE_BUDGET),'a task with a >1 MB source saves within the budget: '+sizes.join(','))
+    const st=saved.tasks.find(t=>t.id===ID),ref=st.spill.source
+    A.equal(st.importText,undefined,'the source is not in the plugin data');A.equal(ref.store,'vault');A.equal(ref.vault,VAULT.root)
+    A.equal(ref.chars,JSON.stringify({importText:big}).length);A.ok(ref.paths.length>=7,'split into parts: '+ref.paths.length)
+    for(const p of ref.paths){A.ok(p.startsWith(T.folderRoot()+'/.bluebird/tasks/'+ID+'-source-'),p);A.ok(V.get(p).length<=T.PART_CHARS)}
+    A.equal(ref.paths.map(p=>V.get(p)).join(''),JSON.stringify({importText:big}))
+    const writesOnce=writes.length;await T.persistRuntime(true)
+    A.equal(writes.length,writesOnce,'an unchanged source is not written again');A.ok(saved.tasks.find(t=>t.id===ID).spill.source)
+    A.equal(T.queue.items[0].importText,big,'in memory the task keeps its source')
+
+    // After a reload the pointer is restored; the source is read back only when needed.
+    const {T2}=boot(saved);await T2.runtimeReady
+    const back=T2.queue.items.find(t=>t.id===ID)
+    A.equal(back.importText,undefined);A.ok(T2.bodyPending.get(back).has('source'));A.ok(T2.hasImportText(back),'still known as an import')
+    A.ok(await T2.ensureBody(back));A.equal(back.importText,big,'read back exactly');A.ok(!T2.bodyPending.get(back).size)
+
+    // An unreadable part: the pointer stays, the task says why, nothing is treated as empty, nothing is cleaned up.
+    const keep=V.get(ref.paths[3]);V.delete(ref.paths[3])
+    const {T2:T3,c:c3}=boot(saved);await T3.runtimeReady
+    let saved3=null;c3.saveData=async data=>{saved3=structuredClone(data)}
+    const lost=T3.queue.items.find(t=>t.id===ID)
+    A.equal(await T3.ensureBody(lost),false);A.match(String(T3.bodyError(lost).message),/file is missing|文件不在了/)
+    await T3.persistRuntime(true)
+    A.deepEqual(saved3.tasks.find(t=>t.id===ID).spill.source,ref,'an unreadable pointer is saved again unchanged')
+    A.ok(ref.paths.filter((_,i)=>i!==3).every(p=>V.get(p)),'its other parts are not cleaned up')
+    // A new run cannot start without its source: the task fails with a reason, before anything is sent.
+    const fetchBefore=globalThis.fetch;let fetched=0;globalThis.fetch=async()=>{fetched++;throw new Error('no network in this check')}
+    const again=T3.retryTask(lost)
+    A.ok(lost.bodyMovedTo===again.id&&again.spill.source===lost.spill.source&&T3.bodyPending.get(again).has('source'),'retry hands the pointer to the new task')
+    while(again.status==='pending'||again.status==='parsing')await new Promise(r=>setTimeout(r,5))
+    A.equal(again.status,'error');A.equal(again.errKey,'bodyUnreadable');A.equal(fetched,0);globalThis.fetch=fetchBefore
+    await T3.persistRuntime(true)
+    const s3=saved3.tasks.find(t=>t.id===ID),n3=saved3.tasks.find(t=>t.id===again.id)
+    A.ok(!s3.spill&&s3.importText===undefined,'the retried task no longer carries the source');A.deepEqual(n3.spill.source,ref,'the new task does')
+    // Once the part is back, the same pointer reads fine.
+    V.set(ref.paths[3],keep);A.ok(await T3.ensureBody(again));A.equal(again.importText,big)
+
+    // Old format (2.5.1 kept a big import inline): loads as before and is moved out on the next save.
+    const old=structuredClone(saved);const ot=old.tasks.find(t=>t.id===ID);delete ot.spill;ot.importText='旧'.repeat(200000)
+    const {T2:T4,c:c4}=boot(old);await T4.runtimeReady
+    let saved4=null;c4.saveData=async data=>{saved4=structuredClone(data)}
+    A.equal(T4.queue.items.find(t=>t.id===ID).importText,'旧'.repeat(200000),'an inline import loads as before')
+    await T4.persistRuntime(true);A.ok(saved4.tasks.find(t=>t.id===ID).spill.source&&T4.savedBytes(saved4)<T4.SPILL_MIN*2)
+
+    // Saved as a note: the body leaves the plugin data, and its parts are emptied once that copy has been saved.
+    Object.assign(task,{status:'completed',notePath:T.folderRoot()+'/long.md',entryId:'e-long',saveError:''})
+    await T.persistRuntime(true)
+    const done=saved.tasks.find(t=>t.id===ID)
+    A.ok(!done.spill&&done.importText===undefined,'a task saved as a note keeps no body');A.ok(ref.paths.every(p=>V.get(p)===''),'its stored parts are emptied')
+    A.ok(T.bodyLean(task)&&!T.getBodyKnown().size)
+
+    // A running task's streamed summary is clipped in the saved copy, never stored apart.
+    T.queue.items.splice(0)
+    const live={id:'00000000-0000-4000-8000-0000000000e2',url:'https://example.com/v',status:'transcribing',vault:VAULT.root,workFolder:T.folderRoot(),summary:'长'.repeat(50000),logs:[],runs:[]}
+    T.queue.items.push(live);await T.persistRuntime(true)
+    A.equal(saved.tasks[0].summary.length,T.LIVE_SUMMARY_MAX);A.ok(!saved.tasks[0].spill);A.equal(live.summary.length,50000)
+    // When it stops without a saved note, the result is stored apart once.
+    Object.assign(live,{status:'completed',saveError:'write failed',data:{meta:{title:'v'},segments:Array.from({length:3000},(_,i)=>({start:i,end:i+1,text:'句子'+i}))}})
+    await T.persistRuntime(true)
+    A.ok(saved.tasks[0].spill.result&&saved.tasks[0].summary===undefined&&saved.tasks[0].data===undefined,'an unsaved result is stored apart')
+
+    // Nowhere to put it (writes fail): the body stays in the data, the same body is not tried again, and the 2.5.1 refusal still applies.
+    T.queue.items.splice(0);sizes.length=0;let tries=0
+    ctx.app.writeFileScoped=async(p,...a)=>{if(p.endsWith('.part')){tries++;throw new Error('HTTP 507')}return scopedBefore(p,...a)}
+    const stuck={id:'00000000-0000-4000-8000-0000000000e3',url:'local://import',status:'error',vault:VAULT.root,workFolder:T.folderRoot(),importText:'卡'.repeat(400000),logs:[],runs:[]}
+    T.queue.items.push(stuck);await T.persistRuntime(true);await T.persistRuntime(true)
+    A.equal(tries,1,'a failed body write is not repeated for the same body');A.equal(sizes.length,1,'the oversized copy is sent once');A.ok(stuck.logSaveError)
+    ctx.app.writeFileScoped=scopedBefore;T.setSaveBudget(T.SAVE_BUDGET)
+
+    // A tampered pointer reaches nothing outside .bluebird/tasks/.
+    V.set('Notes/keep.md','mine')
+    const bad=structuredClone(saved);bad.tasks=[{id:'00000000-0000-4000-8000-0000000000e4',url:'local://import',status:'error',vault:VAULT.root,
+      spill:{source:{store:'vault',vault:VAULT.root,paths:['Notes/keep.md'],chars:4,hash:'0000000000000000'}},logs:[],runs:[]}]
+    const {T2:T5,c:c5}=boot(bad);await T5.runtimeReady;c5.saveData=async()=>{}
+    const evil=T5.queue.items.find(t=>t.id==='00000000-0000-4000-8000-0000000000e4')
+    A.equal(await T5.ensureBody(evil),false);A.match(String(T5.bodyError(evil).message),/match|对不上/)
+    Object.assign(evil,{status:'completed',notePath:'x.md',entryId:'x'});await T5.persistRuntime(true)
+    A.equal(V.get('Notes/keep.md'),'mine','a path that is not ours is never emptied')
+    A.ok(!T.bodyPathOk({store:'vault'},'Plugins/bluebird/.bluebird/tasks/../../x-source-0000000000000000.0.part'))
+
+    // Hosts with ctx.storage: one file per body in the plugin data folder, removed for real.
+    const store=new Map(),removed=[]
+    const storage={write:async(p,d)=>{store.set(p,String(d))},readText:async(p)=>store.has(p)?store.get(p):null,remove:async(p)=>{removed.push(p);store.delete(p)}}
+    const {T2:T6,c:c6}=boot({version:1,tasks:[],drafts:{},presets:[]},{storage});await T6.runtimeReady
+    let saved6=null;c6.saveData=async data=>{saved6=structuredClone(data)}
+    const s6={id:'00000000-0000-4000-8000-0000000000e5',url:'local://import',status:'error',vault:VAULT.root,workFolder:'Plugins/bluebird',importText:big,logs:[],runs:[]}
+    T6.queue.items.push(s6);await T6.persistRuntime(true)
+    const r6=saved6.tasks[0].spill.source
+    A.equal(r6.store,'storage');A.equal(r6.paths.length,1);A.ok(r6.paths[0].startsWith('tasks/'+s6.id+'-source-'));A.equal(r6.vault,undefined)
+    A.equal(store.get(r6.paths[0]),JSON.stringify({importText:big}))
+    s6.hidden=true;T6.retryTask(s6);const moved=T6.queue.items.at(-1);moved.status='error'
+    await T6.persistRuntime(true);A.deepEqual(removed,[],'a body still pointed at by the retry stays')
+    moved.status='completed';moved.notePath='Plugins/bluebird/a.md';await T6.persistRuntime(true)
+    A.deepEqual(removed,[r6.paths[0]],'removed once nothing points at it');A.equal(store.size,0)
+
+    // Parts never split a surrogate pair.
+    const emoji='😀'.repeat(10);A.equal(T.splitParts(emoji,5).join(''),emoji);A.ok(T.splitParts(emoji,5).every(p=>!/[\ud800-\udbff]$/.test(p)))
+  }finally{
+    for(const d of boots)d()
+    T.queue.items.splice(0,T.queue.items.length,...itemsBefore);ctx.saveData=saveBefore;T.setSaveBudget(budgetBefore);ctx.app.writeFileScoped=scopedBefore
+  }
 }
 
 // Legacy diagnostics distinguish unreadable indexes from an empty folder.
