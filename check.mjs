@@ -937,7 +937,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
 // Upgrade: real event replay, duplicate event ids, safe export and durable tool details.
 {
   const fetchBefore=globalThis.fetch,windowBefore=globalThis.window
-  const cfg={backendUrl:'http://fixture',token:'credential',hostExecution:true}
+  const cfg={backendUrl:'http://fixture',token:'credential',modelId:'fixture',hostExecution:true}
   const task={id:'log-fixture',url:'https://example.com/video',requirements:'Bilingual study material',runs:[],logs:[]}
   const events=[{seq:1,type:'tool_call',payload:{name:'run_bash',arguments:{authorization:'SECRET'}}},{seq:2,type:'tool_result',payload:{content:'HTTP 567: retrieval failed'}},{seq:3,type:'token',payload:{delta:'# Result'}},{seq:4,type:'done',payload:{content:'# Result'}}]
   globalThis.fetch=async(url)=>url.endsWith('/agent/runs')?{ok:true,json:async()=>({runId:'run-fixture'})}:{ok:true,body:new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(events.map(e=>'data: '+JSON.stringify(e)+'\r\n').join('')));c.close()}})}
@@ -1060,7 +1060,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     // Through a real run: streamed tokens with a pause between them save nothing during the pause.
     T.queue.items.splice(0);saves.length=0;ctx.saveData=async data=>{saves.push({at:Date.now()})}
     const marks={}
-    globalThis.window={tangu:{getConfig:async()=>({backendUrl:'http://fixture',token:'fixture'})}}
+    globalThis.window={tangu:{getConfig:async()=>({backendUrl:'http://fixture',token:'fixture',modelId:'fixture'})}}
     globalThis.fetch=async(url)=>{
       if(String(url).endsWith('/agent/runs'))return new Response(JSON.stringify({runId:'run-pause'}))
       const enc=new TextEncoder()
@@ -1282,7 +1282,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
 // start is cancelled by its own id, never by the previous transcript run's id.
 {
   const oldFetch=globalThis.fetch,oldWindow=globalThis.window
-  const cfg={backendUrl:'http://fixture',token:'fixture',hostExecution:true}
+  const cfg={backendUrl:'http://fixture',token:'fixture',modelId:'fixture',hostExecution:true}
   globalThis.window={tangu:{getConfig:async()=>cfg}}
   const task={id:'late-cancel',status:'parsing',runs:[{id:'old-transcript',backendUrl:cfg.backendUrl}],logs:[]}
   T.queue.items.push(task)
@@ -1314,7 +1314,7 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
 // reconnect must not generate another run or overwrite a user's edited note.
 {
   const oldFetch=globalThis.fetch,oldWindow=globalThis.window
-  const cfg={backendUrl:'http://fixture',token:'fixture',hostExecution:true}
+  const cfg={backendUrl:'http://fixture',token:'fixture',modelId:'fixture',hostExecution:true}
   globalThis.window={tangu:{getConfig:async()=>cfg}}
   const task={id:'recover-summary',status:'interrupted',startPending:true,phase:'summary',backendUrl:cfg.backendUrl,sessionId:'recover-session',runs:[{id:'transcript',backendUrl:cfg.backendUrl}],logs:[],url:'https://example.com/recovery',plat:T.parsePlatform('https://example.com/recovery'),vault:VAULT.root,workFolder:T.folderRoot(),progress:0}
   T.queue.items.push(task);let posts=0
@@ -1376,11 +1376,132 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
  }finally{VAULT.root=oldRoot;ctx.app.workFolder=oldFolder;ctx.app.migrateWorkFolder=oldMigration;if(oldCustom===undefined)_ls.delete('plugin.bluebird.workFolder');else _ls.set('plugin.bluebird.workFolder',oldCustom)}
 }
 
+// 2.5.3: the run log carries the manifest version; a run without a model asks the host, then the engine catalog,
+// then the Tangu chat model, and never sends an empty model_id; engine refusals read as a sentence, not raw JSON.
+{
+  const manifest=JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url),'utf8'))
+  A.equal(T.PLUGIN_VERSION,manifest.version,'PLUGIN_VERSION in main.js must match manifest.json')
+  A.ok(!/pluginVersion:\s*'/.test(src),'run_started must not hard-code a version')
+  const oldFetch=globalThis.fetch,oldWindow=globalThis.window,oldLocale=ctx.getLocale,oldTangu=ctx.tangu,itemsBefore=T.queue.items.splice(0)
+  ctx.getLocale=()=>'zh'
+  const hostCfg={backendUrl:'http://fixture',token:'fixture'}
+  globalThis.window={tangu:{getConfig:async()=>({...hostCfg}),executionCapabilities:{host:true}}}
+  // catalog: { status, body } or 'hang'; start: { status, body }
+  let catalog,start,calls
+  globalThis.fetch=async(url,options={})=>{
+    url=String(url);calls.push({url,options})
+    if(url.includes('/agent/models')){
+      if(catalog==='hang')return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason)))
+      if(catalog==='throw')throw Error('network down')
+      return new Response(catalog.body,{status:catalog.status})
+    }
+    if(url.endsWith('/agent/runs'))return new Response(start.body,{status:start.status})
+    const content='# Result\n\nBody.\n\n```json bluebird\n'+JSON.stringify({meta:{title:'Model fallback'},segments:[]})+'\n```'
+    return new Response('data: '+JSON.stringify({seq:1,type:'done',payload:{content}})+'\n\n')
+  }
+  const posts=()=>calls.filter(c=>c.options.method==='POST'&&c.url.endsWith('/agent/runs'))
+  const mk=id=>({id,status:'pending',sessionId:'model-session',runs:[],logs:[],url:'https://example.com/'+id,plat:T.parsePlatform('https://example.com/'+id),vault:VAULT.root,workFolder:T.folderRoot(),progress:0,importText:'Imported source text'})
+  const runTask=async(id)=>{const task=mk(id);T.queue.items.push(task);await T.qRun(task);return task}
+  try{
+    // ① Empty config, the engine catalog has a default: that model is sent, recorded and logged with the real version.
+    calls=[];catalog={status:200,body:JSON.stringify({defaultModelId:'catalog-default',models:[]})};start={status:200,body:JSON.stringify({runId:'run-catalog'})}
+    let task=await runTask('00000000-0000-4000-8000-0000000000f1')
+    A.equal(task.status,'completed',JSON.stringify(task.logs.slice(-3)))
+    A.equal(JSON.parse(posts()[0].options.body).model_id,'catalog-default')
+    const modelsCall=calls.find(c=>c.url.includes('/agent/models'))
+    A.equal(modelsCall.url,'http://fixture/agent/models?app_id=tangu');A.equal(modelsCall.options.headers.Authorization,'Bearer fixture')
+    A.equal(task.runs[0].modelId,'catalog-default')
+    const started=task.logs.find(l=>l.type==='run_started')
+    A.equal(started.payload.pluginVersion,manifest.version);A.equal(started.payload.modelId,'catalog-default')
+
+    // ② The host has a model on a second read (page filled its default late): no catalog request.
+    calls=[];let reads=0
+    globalThis.window.tangu.getConfig=async()=>(++reads>1?{...hostCfg,modelId:'host-model'}:{...hostCfg})
+    A.equal(await T.resolveModelId(await T.getCfg()),'host-model');A.equal(calls.length,0)
+    globalThis.window.tangu.getConfig=async()=>({...hostCfg})
+    // A configured model is used as is.
+    A.equal(await T.resolveModelId({...hostCfg,modelId:'chosen'}),'chosen');A.equal(calls.length,0)
+    // A host model for another account (switched between reads) is not borrowed: the catalog decides.
+    globalThis.window.tangu.getConfig=async()=>({...hostCfg,token:'other-account',modelId:'other-model'});catalog={status:200,body:JSON.stringify({defaultModelId:'catalog-default'})}
+    A.equal(await T.resolveModelId({...hostCfg}),'catalog-default')
+    // A host read that never answers does not hold the run (or a cancel) forever.
+    calls=[];globalThis.window.tangu.getConfig=()=>new Promise(()=>{})
+    const slow=Date.now();A.equal(await T.resolveModelId({...hostCfg}),'catalog-default');A.ok(Date.now()-slow<7000)
+    globalThis.window.tangu.getConfig=async()=>({...hostCfg})
+
+    // ③ The catalog answers with no default (so the engine has none): zero POSTs, a retryable failure that says what to do, in both languages.
+    calls=[];catalog={status:200,body:JSON.stringify({defaultModelId:'',models:[]})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f2')
+    A.equal(posts().length,0,'no run is started when the engine has no model')
+    A.equal(task.status,'error');A.equal(task.errKey,'errNoModel');A.ok(!task.startPending)
+    A.equal(T.qErrText(task),T.t('errNoModel'));A.ok(task.logs.some(l=>l.type==='run_not_started'))
+    ctx.getLocale=()=>'en';A.ok(/^No model is available/.test(T.qErrText(task)),T.qErrText(task));ctx.getLocale=()=>'zh'
+    // The catalog can't be reached: the engine may still have its own default, so the run goes out without model_id.
+    for(const [name,c] of [['http',{status:503,body:'<html>Bad gateway</html>'}],['network','throw']]){
+      calls=[];catalog=c;start={status:200,body:JSON.stringify({runId:'run-'+name})}
+      task=await runTask('00000000-0000-4000-8000-0000000000f'+(name==='http'?3:4))
+      A.equal(posts().length,1,name);A.equal(JSON.parse(posts()[0].options.body).model_id,undefined,name);A.equal(task.status,'completed',name)
+    }
+    // A shell-less multi-account engine (public island visitors) has no default of its own: catalog unreachable → no request either.
+    globalThis.window.tangu.executionCapabilities={host:false,pluginScripts:true}
+    calls=[];catalog='throw'
+    task=await runTask('00000000-0000-4000-8000-0000000000fa')
+    A.equal(posts().length,0,'no empty request on a multi-account engine');A.equal(task.errKey,'errNoModel')
+    globalThis.window.tangu.executionCapabilities={host:true}
+    // …and if the engine has none either, its refusal reads as the same sentence.
+    calls=[];catalog='throw';start={status:400,body:JSON.stringify({detail:'session_id and model_id are required'})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f9')
+    A.equal(task.errKey,'errNoModel');A.equal(T.qErrText(task),T.t('errNoModel'))
+
+    // ④ Catalog down but Tangu has a chat model: that one is used.
+    calls=[];catalog='throw';ctx.tangu={activeModel:()=>({id:'chat-model',name:'Chat'})};start={status:200,body:JSON.stringify({runId:'run-chat'})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f5')
+    A.equal(task.status,'completed');A.equal(JSON.parse(posts()[0].options.body).model_id,'chat-model')
+    ctx.tangu=oldTangu
+
+    // ⑤ Cancelling while the catalog is still loading stops there.
+    calls=[];catalog='hang'
+    const aborter=new AbortController(),pending=T.resolveModelId({...hostCfg},aborter.signal)
+    while(!calls.some(c=>c.url.includes('/agent/models')))await new Promise(r=>setTimeout(r,0))
+    aborter.abort();await A.rejects(pending,e=>e.aborted===true)
+
+    // ⑥ Engine refusals: the sentence, not the JSON; the raw body stays in the log.
+    catalog={status:200,body:JSON.stringify({defaultModelId:'catalog-default'})}
+    calls=[];start={status:400,body:JSON.stringify({detail:'session_id and model_id are required'})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f6')
+    A.equal(task.status,'error');A.ok(!T.qErrText(task).includes('{'),T.qErrText(task))
+    A.equal(task.errKey,'errRunRejected','a model was sent, so the missing piece is the session: keep the engine words, not the model hint')
+    A.equal(task.logs.find(l=>l.type==='run_rejected').payload.body,start.body)
+    calls=[];start={status:409,body:JSON.stringify({detail:'This delegated task is still running. Continue after it finishes.'})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f7')
+    A.equal(task.errKey,'errRunRejected');A.equal(T.qErrText(task),'引擎没有接下这次整理:This delegated task is still running. Continue after it finishes.')
+    ctx.getLocale=()=>'en';A.ok(T.qErrText(task).startsWith('The engine didn’t accept this task: This delegated'),T.qErrText(task));ctx.getLocale=()=>'zh'
+    A.equal(T.taskSnapshot(task).errVars.msg,'This delegated task is still running. Continue after it finishes.','the sentence survives a restart')
+    calls=[];start={status:502,body:'<html><body>Bad gateway</body></html>'}
+    task=await runTask('00000000-0000-4000-8000-0000000000f8')
+    A.equal(task.errKey,'errRunStart');A.ok(T.qErrText(task).includes('502')&&!T.qErrText(task).includes('<html'),T.qErrText(task))
+
+    // ⑦ Records saved by older versions with the raw JSON, and run error events, read as sentences too.
+    A.equal(T.qErrText({errKey:'',error:'{"detail":"session_id and model_id are required"}'}),T.t('errNoModel'))
+    A.equal(T.qErrText({errKey:'',error:'{"detail":"Session not found"}'}),'Session not found')
+    A.equal(T.qErrText({errKey:'',error:'{"ok":false}'}),T.t('errAnalyze'))
+    A.equal(T.qErrText({errKey:'',error:'plain words from the engine'}),'plain words from the engine')
+    A.equal(T.qErrText({errKey:'',error:'Save failed: {"path":"note.md"}'}),'Save failed: {"path":"note.md"}','text that merely contains JSON stays as is')
+    A.equal(T.engineDetail('HTTP 502 {"ok":false}'),'');A.equal(T.engineDetail({error:{message:'object payload'}}),'object payload')
+    A.equal(T.engineDetail('400 {"error":{"message":"Quota exceeded","type":"insufficient_quota"}}'),'Quota exceeded')
+    A.equal(T.engineDetail('{"error":"bad request"}'),'bad request')
+    A.equal(T.engineDetail('HTTP 567: retrieval failed'),'HTTP 567: retrieval failed')
+    const evTask={id:'stream-error',runs:[],logs:[]}
+    globalThis.fetch=async()=>new Response('data: '+JSON.stringify({seq:1,type:'error',payload:{error:'{"detail":"upstream said no"}'}})+'\n\n')
+    await A.rejects(T.streamRun({...hostCfg},'run-x',null,null,null,evTask),e=>e.message==='upstream said no'&&e.engineTerminal===true)
+  }finally{T.queue.items.splice(0,T.queue.items.length,...itemsBefore);globalThis.fetch=oldFetch;globalThis.window=oldWindow;ctx.tangu=oldTangu;if(oldLocale)ctx.getLocale=oldLocale;else delete ctx.getLocale}
+}
+
 // Disabling during host ASR stops before a second model run can start.
 {
   const oldFetch=globalThis.fetch,oldWindow=globalThis.window
   let resolveAsr,posts=0
-  globalThis.window={tangu:{getConfig:async()=>({backendUrl:'http://fixture',token:'fixture'}),transcribeAudioFile:()=>new Promise(resolve=>{resolveAsr=resolve})}}
+  globalThis.window={tangu:{getConfig:async()=>({backendUrl:'http://fixture',token:'fixture',modelId:'fixture'}),transcribeAudioFile:()=>new Promise(resolve=>{resolveAsr=resolve})}}
   const task={id:'disable-asr',status:'parsing',sessionId:'asr-session',runs:[],logs:[],url:'https://example.com/asr',plat:T.parsePlatform('https://example.com/asr'),vault:VAULT.root,workFolder:T.folderRoot(),progress:0}
   T.queue.items.push(task)
   globalThis.fetch=async(url)=>{
