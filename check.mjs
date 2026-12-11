@@ -1421,17 +1421,31 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     globalThis.window.tangu.getConfig=async()=>({...hostCfg})
     // A configured model is used as is.
     A.equal(await T.resolveModelId({...hostCfg,modelId:'chosen'}),'chosen');A.equal(calls.length,0)
+    // A host model for another account (switched between reads) is not borrowed: the catalog decides.
+    globalThis.window.tangu.getConfig=async()=>({...hostCfg,token:'other-account',modelId:'other-model'});catalog={status:200,body:JSON.stringify({defaultModelId:'catalog-default'})}
+    A.equal(await T.resolveModelId({...hostCfg}),'catalog-default')
+    // A host read that never answers does not hold the run (or a cancel) forever.
+    calls=[];globalThis.window.tangu.getConfig=()=>new Promise(()=>{})
+    const slow=Date.now();A.equal(await T.resolveModelId({...hostCfg}),'catalog-default');A.ok(Date.now()-slow<7000)
+    globalThis.window.tangu.getConfig=async()=>({...hostCfg})
 
-    // ③ Catalog empty / failing / unreachable: zero POSTs, a retryable failure that says what to do, in both languages.
-    for(const [name,c] of [['empty',{status:200,body:JSON.stringify({defaultModelId:'',models:[]})}],['http',{status:503,body:'<html>Bad gateway</html>'}],['network','throw']]){
-      calls=[];catalog=c
-      task=await runTask('00000000-0000-4000-8000-0000000000f'+(name==='empty'?2:name==='http'?3:4))
-      A.equal(posts().length,0,name+': no run is started without a model')
-      A.equal(task.status,'error',name);A.equal(task.errKey,'errNoModel',name);A.ok(!task.startPending,name)
-      A.equal(T.qErrText(task),T.t('errNoModel'))
-      A.ok(task.logs.some(l=>l.type==='run_not_started'),name)
-    }
+    // ③ The catalog answers with no default (so the engine has none): zero POSTs, a retryable failure that says what to do, in both languages.
+    calls=[];catalog={status:200,body:JSON.stringify({defaultModelId:'',models:[]})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f2')
+    A.equal(posts().length,0,'no run is started when the engine has no model')
+    A.equal(task.status,'error');A.equal(task.errKey,'errNoModel');A.ok(!task.startPending)
+    A.equal(T.qErrText(task),T.t('errNoModel'));A.ok(task.logs.some(l=>l.type==='run_not_started'))
     ctx.getLocale=()=>'en';A.ok(/^No model is available/.test(T.qErrText(task)),T.qErrText(task));ctx.getLocale=()=>'zh'
+    // The catalog can't be reached: the engine may still have its own default, so the run goes out without model_id.
+    for(const [name,c] of [['http',{status:503,body:'<html>Bad gateway</html>'}],['network','throw']]){
+      calls=[];catalog=c;start={status:200,body:JSON.stringify({runId:'run-'+name})}
+      task=await runTask('00000000-0000-4000-8000-0000000000f'+(name==='http'?3:4))
+      A.equal(posts().length,1,name);A.equal(JSON.parse(posts()[0].options.body).model_id,undefined,name);A.equal(task.status,'completed',name)
+    }
+    // …and if the engine has none either, its refusal reads as the same sentence.
+    calls=[];catalog='throw';start={status:400,body:JSON.stringify({detail:'session_id and model_id are required'})}
+    task=await runTask('00000000-0000-4000-8000-0000000000f9')
+    A.equal(task.errKey,'errNoModel');A.equal(T.qErrText(task),T.t('errNoModel'))
 
     // ④ Catalog down but Tangu has a chat model: that one is used.
     calls=[];catalog='throw';ctx.tangu={activeModel:()=>({id:'chat-model',name:'Chat'})};start={status:200,body:JSON.stringify({runId:'run-chat'})}
@@ -1449,7 +1463,8 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     catalog={status:200,body:JSON.stringify({defaultModelId:'catalog-default'})}
     calls=[];start={status:400,body:JSON.stringify({detail:'session_id and model_id are required'})}
     task=await runTask('00000000-0000-4000-8000-0000000000f6')
-    A.equal(task.status,'error');A.equal(task.errKey,'errNoModel');A.ok(!T.qErrText(task).includes('{'),T.qErrText(task))
+    A.equal(task.status,'error');A.ok(!T.qErrText(task).includes('{'),T.qErrText(task))
+    A.equal(task.errKey,'errRunRejected','a model was sent, so the missing piece is the session: keep the engine words, not the model hint')
     A.equal(task.logs.find(l=>l.type==='run_rejected').payload.body,start.body)
     calls=[];start={status:409,body:JSON.stringify({detail:'This delegated task is still running. Continue after it finishes.'})}
     task=await runTask('00000000-0000-4000-8000-0000000000f7')
@@ -1465,6 +1480,8 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
     A.equal(T.qErrText({errKey:'',error:'{"detail":"Session not found"}'}),'Session not found')
     A.equal(T.qErrText({errKey:'',error:'{"ok":false}'}),T.t('errAnalyze'))
     A.equal(T.qErrText({errKey:'',error:'plain words from the engine'}),'plain words from the engine')
+    A.equal(T.qErrText({errKey:'',error:'Save failed: {"path":"note.md"}'}),'Save failed: {"path":"note.md"}','text that merely contains JSON stays as is')
+    A.equal(T.engineDetail('HTTP 502 {"ok":false}'),'');A.equal(T.engineDetail({error:{message:'object payload'}}),'object payload')
     A.equal(T.engineDetail('400 {"error":{"message":"Quota exceeded","type":"insufficient_quota"}}'),'Quota exceeded')
     A.equal(T.engineDetail('{"error":"bad request"}'),'bad request')
     A.equal(T.engineDetail('HTTP 567: retrieval failed'),'HTTP 567: retrieval failed')

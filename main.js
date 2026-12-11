@@ -84,7 +84,7 @@ const MSG = {
     errNoEngine: '未连接到 Tangu 引擎', errNeedLogin: '引擎会话不可用,请先连接或登录当前宿主',
     errRunStart: '引擎没能开始整理(HTTP {code}),稍后重试', errNoRunId: '引擎未返回 runId',
     errRunRejected: '引擎没有接下这次整理:{msg}',
-    errNoModel: '还没有可用的模型:引擎的模型目录暂时取不到。稍后重试,或先在设置里选一个模型。',
+    errNoModel: '还没有可用的模型:引擎这次没能确定用哪个模型。稍后重试,或先在设置里选一个模型。',
     errSubscribe: '订阅事件失败 HTTP {code}', errAnalyze: '整理失败',
     errStreamCut: '与引擎的连接中断,未收到完成事件(可重试)',
     errNoHostExecution: '当前引擎未提供本机执行能力,无法运行视频抓取。仍可收藏链接和阅读已有记录。',
@@ -193,7 +193,7 @@ const MSG = {
     errNoEngine: 'Not connected to the Tangu engine', errNeedLogin: 'No active engine session. Connect or sign in to this host first.',
     errRunStart: 'The engine couldn’t start organizing (HTTP {code}). Try again shortly.', errNoRunId: 'The engine returned no runId',
     errRunRejected: 'The engine didn’t accept this task: {msg}',
-    errNoModel: 'No model is available yet: the engine’s model list can’t be reached right now. Try again shortly, or choose a model in Settings first.',
+    errNoModel: 'No model is available yet: the engine couldn’t tell which model to use. Try again shortly, or choose a model in Settings first.',
     errSubscribe: 'Could not subscribe to the run events (HTTP {code})', errAnalyze: 'Could not organize this',
     errStreamCut: 'Lost the connection to the engine before it finished — you can retry',
     errNoHostExecution: 'This engine does not provide host execution for video fetching. You can still save links and read existing entries.',
@@ -1079,10 +1079,9 @@ async function streamRun(cfg, runId, onTick, signal, onStage, task) {
   throw new Error(t('errStreamCut'))
 }
 /** 引擎拒绝或报错时回的多半是 JSON(`{detail}` / `{message}` / `{error:{message}}`),也可能是「400 {...}」或代理的 HTML 页。
- *  取出能读的那一句;是 JSON 却没有可读字段、或是 HTML 页 → ''(调用方换成自己的文案)。纯文本原样返回。原文另记进任务日志。 */
+ *  取出能读的那一句;整段是 JSON(或只带状态码前缀)却没有可读字段、或是 HTML 页 → ''(调用方换成自己的文案)。
+ *  别的文字原样返回(哪怕里面夹着一段 JSON,比如「保存失败:{"path":…}」)。原文另记进任务日志。 */
 function engineDetail(raw) {
-  const text = String(raw ?? '').trim()
-  if (!text) return ''
   const pick = (v, depth = 0) => {
     if (!v || typeof v !== 'object' || Array.isArray(v) || depth > 2) return ''
     for (const k of ['detail', 'message', 'error']) {
@@ -1092,10 +1091,15 @@ function engineDetail(raw) {
     }
     return ''
   }
+  if (raw && typeof raw === 'object') return pick(raw).slice(0, 300)
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
   const at = text.indexOf('{')
   if (at >= 0) {
     let parsed; try { parsed = JSON.parse(text.slice(at)) } catch { parsed = undefined }
-    if (parsed !== undefined) return pick(parsed).slice(0, 300)
+    const found = parsed === undefined ? '' : pick(parsed)
+    if (found) return found.slice(0, 300)
+    if (parsed !== undefined && /^(HTTP\s*)?(\d{3}\b[^{]*)?$/i.test(text.slice(0, at).trim())) return ''
   }
   return /^<|<html[\s>]/i.test(text) ? '' : text.slice(0, 300)
 }
@@ -1111,25 +1115,40 @@ function readableError(raw) {
 }
 /** 建 run 时没有可用模型(errNoModel):不发请求,任务直接落成可重试的失败。 */
 const noModelError = () => Object.assign(new Error(t('errNoModel')), { engineTerminal: true, errKey: 'errNoModel' })
-/** 建 run 要带的模型。连接配置里没有时(多账号引擎、页面还没取到模型目录),依次问:宿主再读一次配置 →
- *  引擎模型目录的缺省(就是引擎自己会兜的那个)→ Tangu 当前聊天用的模型。都没有返回 '',调用方不发请求。
- *  只用于这一次 run,不写回宿主配置。 */
-async function resolveModelId(cfg, signal) {
+const cancelledError = () => Object.assign(Error(t('canceled')), { aborted: true })
+/** 宿主读配置最多等这么久:读不回来就当它这一下没给,不让取消卡在「正在取消」上。 */
+function settleWithin(promise, ms, signal) {
+  return new Promise((resolve, reject) => {
+    const done = (fn, v) => { clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); fn(v) }
+    const onAbort = () => done(reject, cancelledError())
+    const timer = setTimeout(() => done(resolve, null), ms)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+    Promise.resolve(promise).then((v) => done(resolve, v), () => done(resolve, null))
+  })
+}
+/** 建 run 要带的模型。连接配置里没有时(多账号引擎、页面还没取到模型目录),依次问:宿主再读一次配置(同一引擎、同一账号)→
+ *  引擎模型目录的缺省(就是引擎自己会兜的那个)→ Tangu 当前聊天用的模型。只用于这一次 run,不写回宿主配置。
+ *  返回:模型 id;`null` = 目录答了、确实没有缺省,也没有别的来源(发了也是 400,调用方不发);
+ *  `''` = 目录这一下取不到,说不准引擎自己有没有缺省 —— 照旧不带 model_id 发,让引擎定(引擎没有就回 400,同样落成 errNoModel)。 */
+async function resolveModelId(cfg, signal, task) {
   if (cfg.modelId) return cfg.modelId
+  const stop = () => { if (signal?.aborted || task?.cancelRequested) throw cancelledError() }
   const tg = globalThis.window && window.tangu
   try {
-    const c = tg && tg.getConfig ? await tg.getConfig() : null
-    if (c && typeof c.modelId === 'string' && c.modelId && String(c.backendUrl || '').replace(/\/$/, '') === cfg.backendUrl) return c.modelId
-  } catch { /* 宿主这一下没给,往下问引擎 */ }
-  if (signal?.aborted) throw Object.assign(Error(t('canceled')), { aborted: true })
+    const c = tg && tg.getConfig ? await settleWithin(tg.getConfig(), 5000, signal) : null
+    if (c && typeof c.modelId === 'string' && c.modelId && String(c.backendUrl || '').replace(/\/$/, '') === cfg.backendUrl && (c.token || '') === cfg.token) return c.modelId
+  } catch (e) { if (e?.aborted) throw e }
+  stop()
+  let answered = false
   try {
     const timeout = AbortSignal.timeout(10000)
     const res = await fetch(`${cfg.backendUrl}/agent/models?app_id=${encodeURIComponent(APP_ID)}`, {
       headers: engineHeaders(cfg), signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout })
-    if (res.ok) { const id = (await res.json())?.defaultModelId; if (typeof id === 'string' && id) return id }
-  } catch { if (signal?.aborted) throw Object.assign(Error(t('canceled')), { aborted: true }) }
+    if (res.ok) { const id = (await res.json())?.defaultModelId; answered = true; if (typeof id === 'string' && id) return id }
+  } catch { answered = false }
+  stop()
   try { const m = ctx.tangu?.activeModel?.(); if (m && typeof m.id === 'string' && m.id) return m.id } catch { /* 非 Tangu 宿主没有这一截 */ }
-  return ''
+  return answered ? null : ''
 }
 /** secretEnv:只给本次 run 的 run_bash 子进程(引擎 secret_env,不落库、不进提示词);旧引擎不认这个字段,等于不带。 */
 async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, resumeId, secretEnv) {
@@ -1140,19 +1159,21 @@ async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, 
   if (!runId) {
     onStage?.(6, 'stgSubmit', null, 'parsing')
     // 先定模型再标记「正在建 run」:取不到模型时任务直接落成失败,不会卡在待确认的启动上
-    const modelId = await resolveModelId(cfg, signal)
-    if (task?.cancelRequested) throw Object.assign(Error(t('canceled')), { aborted: true })
+    const modelId = await resolveModelId(cfg, signal, task)
+    if (task?.cancelRequested) throw cancelledError()
     if (pluginDisposed) throw Error(t('interrupted'))
-    if (!modelId) { logEvent(task, 'run_not_started', { reason: 'no_model', backendUrl: cfg.backendUrl }); throw noModelError() }
+    if (modelId === null) { logEvent(task, 'run_not_started', { reason: 'no_model', backendUrl: cfg.backendUrl }); throw noModelError() }
     if(task){task.startPending=true;task.backendUrl=cfg.backendUrl;await persistRuntime(true)}
     const start = await fetch(`${cfg.backendUrl}/agent/runs`, {
       method: 'POST', headers: engineHeaders(cfg, true),
       ...(task ? {signal:AbortSignal.timeout(30000)} : { signal }),
-      body: JSON.stringify({ session_id:sessionId, model_id:modelId, app_id:APP_ID, message, attachments:[], agent_config:{ agentSlug:AGENT_SLUG, execMode:'host', cwd:cfg.cwd || undefined }, ...(secretEnv ? { secret_env:secretEnv } : {}) }),
+      body: JSON.stringify({ session_id:sessionId, model_id:modelId || undefined, app_id:APP_ID, message, attachments:[], agent_config:{ agentSlug:AGENT_SLUG, execMode:'host', cwd:cfg.cwd || undefined }, ...(secretEnv ? { secret_env:secretEnv } : {}) }),
     })
     if (!start.ok) {
       if(task)task.startPending=false
-      const raw = await start.text().catch(() => ''), detail = engineDetail(raw), known = detail && knownDetailKey(detail)
+      const raw = await start.text().catch(() => ''), detail = engineDetail(raw)
+      let known = detail ? knownDetailKey(detail) : ''
+      if (known === 'errNoModel' && modelId) known = '' // 带了模型还这么说 = 缺的是会话 id,照引擎原话给
       logEvent(task, 'run_rejected', { status:start.status, body:raw })
       throw Object.assign(new Error(detail || t('errRunStart', { code:start.status })), { engineTerminal:true, engineRaw:raw,
         errKey: known || (detail ? 'errRunRejected' : 'errRunStart'), errVars: known ? null : detail ? { msg:detail } : { code:start.status } })
@@ -1161,8 +1182,8 @@ async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, 
     if (!runId) throw new Error(t('errNoRunId'))
     if (task) {
       task.startPending=false
-      task.runs.push({ id:runId, phase:task.phase || 'transcript', backendUrl:cfg.backendUrl, modelId, startedAt:new Date().toISOString() })
-      logEvent(task,'run_started',{ phase:task.phase, modelId, pluginVersion:PLUGIN_VERSION, agent:AGENT_SLUG },runId)
+      task.runs.push({ id:runId, phase:task.phase || 'transcript', backendUrl:cfg.backendUrl, modelId:modelId || '', startedAt:new Date().toISOString() })
+      logEvent(task,'run_started',{ phase:task.phase, modelId:modelId || '', pluginVersion:PLUGIN_VERSION, agent:AGENT_SLUG },runId)
       await persistRuntime(true)
       if (task.cancelRequested) await qCancel(task.id)
     }
