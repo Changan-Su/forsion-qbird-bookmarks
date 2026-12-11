@@ -14,6 +14,8 @@
 const PLUGIN_ID = 'bluebird'
 const AGENT_SLUG = 'bluebird'
 const APP_ID = 'tangu'
+/** 等于 manifest.json 的 version(插件运行时读不到自己的 manifest;check.mjs 断言两边一致,发版改版本号时一起改)。 */
+const PLUGIN_VERSION = '2.5.3'
 
 // ══ 双语(1.5.0)══════════════════════════════════════════════════════════════
 // 一份 MSG,两侧键集合必须完全相等(check.mjs 断言);占位符一律 {name},不靠模板串拼(英文语序不同)。
@@ -80,7 +82,9 @@ const MSG = {
     stepSubmit: '提交', stepQueue: '排队', stepTranscribe: '转录', stepSummarize: '整理', stepSave: '保存',
     // 错误
     errNoEngine: '未连接到 Tangu 引擎', errNeedLogin: '引擎会话不可用,请先连接或登录当前宿主',
-    errRunStart: '起 run 失败 HTTP {code}', errNoRunId: '引擎未返回 runId',
+    errRunStart: '引擎没能开始整理(HTTP {code}),稍后重试', errNoRunId: '引擎未返回 runId',
+    errRunRejected: '引擎没有接下这次整理:{msg}',
+    errNoModel: '还没有可用的模型:引擎的模型目录暂时取不到。稍后重试,或先在设置里选一个模型。',
     errSubscribe: '订阅事件失败 HTTP {code}', errAnalyze: '整理失败',
     errStreamCut: '与引擎的连接中断,未收到完成事件(可重试)',
     errNoHostExecution: '当前引擎未提供本机执行能力,无法运行视频抓取。仍可收藏链接和阅读已有记录。',
@@ -187,7 +191,9 @@ const MSG = {
     stgSummarizing: 'Organizing', stgAsr: 'Transcribing audio', stgSaving: 'Saving', stgDone: 'Done',
     stepSubmit: 'Submit', stepQueue: 'Queue', stepTranscribe: 'Transcribe', stepSummarize: 'Organize', stepSave: 'Save',
     errNoEngine: 'Not connected to the Tangu engine', errNeedLogin: 'No active engine session. Connect or sign in to this host first.',
-    errRunStart: 'Could not start the run (HTTP {code})', errNoRunId: 'The engine returned no runId',
+    errRunStart: 'The engine couldn’t start organizing (HTTP {code}). Try again shortly.', errNoRunId: 'The engine returned no runId',
+    errRunRejected: 'The engine didn’t accept this task: {msg}',
+    errNoModel: 'No model is available yet: the engine’s model list can’t be reached right now. Try again shortly, or choose a model in Settings first.',
     errSubscribe: 'Could not subscribe to the run events (HTTP {code})', errAnalyze: 'Could not organize this',
     errStreamCut: 'Lost the connection to the engine before it finished — you can retry',
     errNoHostExecution: 'This engine does not provide host execution for video fetching. You can still save links and read existing entries.',
@@ -1057,7 +1063,7 @@ async function streamRun(cfg, runId, onTick, signal, onStage, task) {
     if (ev.type === 'token' && ev.payload?.delta) { content += ev.payload.delta; onTick?.(content) }
     const stage = stageOf(ev, content); if (stage) onStage?.(stage.pct, stage.key, stage.vars, stage.st)
     if (ev.type === 'done') { onStage?.(100, 'stgDone'); return { content: ev.payload?.content || content } }
-    if (ev.type === 'error') { const e = new Error(ev.payload?.error || t('errAnalyze')); e.engineTerminal = true; e.aborted = ev.payload?.aborted; throw e }
+    if (ev.type === 'error') { const raw = ev.payload?.error, e = new Error(engineDetail(raw) || t('errAnalyze')); e.engineTerminal = true; e.aborted = ev.payload?.aborted; e.engineRaw = raw; throw e }
     return null
   }
   try {
@@ -1072,6 +1078,59 @@ async function streamRun(cfg, runId, onTick, signal, onStage, task) {
   } finally { await reader.cancel().catch(() => {}) }
   throw new Error(t('errStreamCut'))
 }
+/** 引擎拒绝或报错时回的多半是 JSON(`{detail}` / `{message}` / `{error:{message}}`),也可能是「400 {...}」或代理的 HTML 页。
+ *  取出能读的那一句;是 JSON 却没有可读字段、或是 HTML 页 → ''(调用方换成自己的文案)。纯文本原样返回。原文另记进任务日志。 */
+function engineDetail(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  const pick = (v, depth = 0) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v) || depth > 2) return ''
+    for (const k of ['detail', 'message', 'error']) {
+      const x = v[k]
+      if (typeof x === 'string' && x.trim()) return x.trim()
+      const inner = pick(x, depth + 1); if (inner) return inner
+    }
+    return ''
+  }
+  const at = text.indexOf('{')
+  if (at >= 0) {
+    let parsed; try { parsed = JSON.parse(text.slice(at)) } catch { parsed = undefined }
+    if (parsed !== undefined) return pick(parsed).slice(0, 300)
+  }
+  return /^<|<html[\s>]/i.test(text) ? '' : text.slice(0, 300)
+}
+/** 引擎的几句已知拒绝 → 词表键(渲染时按当前语言出人话)。 */
+const ENGINE_DETAIL_KEYS = [[/session_id and model_id are required/i, 'errNoModel']]
+const knownDetailKey = (detail) => (ENGINE_DETAIL_KEYS.find(([re]) => re.test(detail)) || [])[1] || ''
+/** 队列里存的失败原因 → 界面上的一句。旧版本存下的是引擎 JSON 原文(12-07 那批),这里一并翻成人话。 */
+function readableError(raw) {
+  const detail = engineDetail(raw)
+  if (!detail) return String(raw ?? '').trim() ? t('errAnalyze') : ''
+  const key = knownDetailKey(detail)
+  return key ? t(key) : detail
+}
+/** 建 run 时没有可用模型(errNoModel):不发请求,任务直接落成可重试的失败。 */
+const noModelError = () => Object.assign(new Error(t('errNoModel')), { engineTerminal: true, errKey: 'errNoModel' })
+/** 建 run 要带的模型。连接配置里没有时(多账号引擎、页面还没取到模型目录),依次问:宿主再读一次配置 →
+ *  引擎模型目录的缺省(就是引擎自己会兜的那个)→ Tangu 当前聊天用的模型。都没有返回 '',调用方不发请求。
+ *  只用于这一次 run,不写回宿主配置。 */
+async function resolveModelId(cfg, signal) {
+  if (cfg.modelId) return cfg.modelId
+  const tg = globalThis.window && window.tangu
+  try {
+    const c = tg && tg.getConfig ? await tg.getConfig() : null
+    if (c && typeof c.modelId === 'string' && c.modelId && String(c.backendUrl || '').replace(/\/$/, '') === cfg.backendUrl) return c.modelId
+  } catch { /* 宿主这一下没给,往下问引擎 */ }
+  if (signal?.aborted) throw Object.assign(Error(t('canceled')), { aborted: true })
+  try {
+    const timeout = AbortSignal.timeout(10000)
+    const res = await fetch(`${cfg.backendUrl}/agent/models?app_id=${encodeURIComponent(APP_ID)}`, {
+      headers: engineHeaders(cfg), signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout })
+    if (res.ok) { const id = (await res.json())?.defaultModelId; if (typeof id === 'string' && id) return id }
+  } catch { if (signal?.aborted) throw Object.assign(Error(t('canceled')), { aborted: true }) }
+  try { const m = ctx.tangu?.activeModel?.(); if (m && typeof m.id === 'string' && m.id) return m.id } catch { /* 非 Tangu 宿主没有这一截 */ }
+  return ''
+}
 /** secretEnv:只给本次 run 的 run_bash 子进程(引擎 secret_env,不落库、不进提示词);旧引擎不认这个字段,等于不带。 */
 async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, resumeId, secretEnv) {
   if(pluginDisposed || signal?.aborted)throw Error(t('interrupted'))
@@ -1080,19 +1139,30 @@ async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, 
   let runId = resumeId
   if (!runId) {
     onStage?.(6, 'stgSubmit', null, 'parsing')
+    // 先定模型再标记「正在建 run」:取不到模型时任务直接落成失败,不会卡在待确认的启动上
+    const modelId = await resolveModelId(cfg, signal)
+    if (task?.cancelRequested) throw Object.assign(Error(t('canceled')), { aborted: true })
+    if (pluginDisposed) throw Error(t('interrupted'))
+    if (!modelId) { logEvent(task, 'run_not_started', { reason: 'no_model', backendUrl: cfg.backendUrl }); throw noModelError() }
     if(task){task.startPending=true;task.backendUrl=cfg.backendUrl;await persistRuntime(true)}
     const start = await fetch(`${cfg.backendUrl}/agent/runs`, {
       method: 'POST', headers: engineHeaders(cfg, true),
       ...(task ? {signal:AbortSignal.timeout(30000)} : { signal }),
-      body: JSON.stringify({ session_id:sessionId, model_id:cfg.modelId || undefined, app_id:APP_ID, message, attachments:[], agent_config:{ agentSlug:AGENT_SLUG, execMode:'host', cwd:cfg.cwd || undefined }, ...(secretEnv ? { secret_env:secretEnv } : {}) }),
+      body: JSON.stringify({ session_id:sessionId, model_id:modelId, app_id:APP_ID, message, attachments:[], agent_config:{ agentSlug:AGENT_SLUG, execMode:'host', cwd:cfg.cwd || undefined }, ...(secretEnv ? { secret_env:secretEnv } : {}) }),
     })
-    if (!start.ok) {if(task)task.startPending=false;throw Object.assign(new Error((await start.text().catch(() => '')) || t('errRunStart', { code:start.status })),{engineTerminal:true})}
+    if (!start.ok) {
+      if(task)task.startPending=false
+      const raw = await start.text().catch(() => ''), detail = engineDetail(raw), known = detail && knownDetailKey(detail)
+      logEvent(task, 'run_rejected', { status:start.status, body:raw })
+      throw Object.assign(new Error(detail || t('errRunStart', { code:start.status })), { engineTerminal:true, engineRaw:raw,
+        errKey: known || (detail ? 'errRunRejected' : 'errRunStart'), errVars: known ? null : detail ? { msg:detail } : { code:start.status } })
+    }
     runId = (await start.json()).runId
     if (!runId) throw new Error(t('errNoRunId'))
     if (task) {
       task.startPending=false
-      task.runs.push({ id:runId, phase:task.phase || 'transcript', backendUrl:cfg.backendUrl, modelId:cfg.modelId || '', startedAt:new Date().toISOString() })
-      logEvent(task,'run_started',{ phase:task.phase, modelId:cfg.modelId || '', pluginVersion:'2.3.0', agent:AGENT_SLUG },runId)
+      task.runs.push({ id:runId, phase:task.phase || 'transcript', backendUrl:cfg.backendUrl, modelId, startedAt:new Date().toISOString() })
+      logEvent(task,'run_started',{ phase:task.phase, modelId, pluginVersion:PLUGIN_VERSION, agent:AGENT_SLUG },runId)
       await persistRuntime(true)
       if (task.cancelRequested) await qCancel(task.id)
     }
@@ -2058,7 +2128,7 @@ const qActive = () => queue.items.filter((i) => i.status === 'parsing' || i.stat
 // 队列项上**存词表键不存成品串**(1.5.1):队列项活得比一次语言切换长,存串就会永远冻在入队那一刻的语言里
 // (英文界面里残留一行「请先登录 Forsion」)。引擎回的原始错误/异常没有键 → 落 error 裸串,渲染时原样出。
 const qStageText = (it) => stageText(it.progressKey, it.progressVars)
-const qErrText = (it) => (it.errKey ? t(it.errKey) : it.error || '')
+const qErrText = (it) => (it.errKey ? t(it.errKey, it.errVars || undefined) : readableError(it.error))
 const shownTasks = () => queue.items.filter((it) => belongsHere(it) && !it.hidden)
 const isRunning = (it) => ['pending','parsing','transcribing','canceling'].includes(it.status)
 /** 要用户动手的任务。自己取消的不算,完成的留在「最近整理」,除非笔记没存上。 */
@@ -2202,7 +2272,7 @@ async function qRun(it, reconnect = false) {
   if (unavailable) { Object.assign(it,{ status:'error',errKey:unavailable,error:'' }); qEmit(); return }
   if (reconnect && it.runs.at(-1).backendUrl !== cfg.backendUrl) { it.status='interrupted'; it.error=t('errNoEngine'); qEmit(); return }
   it.controller = new AbortController()
-  Object.assign(it,{ status:'parsing',progressKey:'stgSubmit',progressVars:null,startedAt:it.startedAt || Date.now(),errKey:'',error:'' })
+  Object.assign(it,{ status:'parsing',progressKey:'stgSubmit',progressVars:null,startedAt:it.startedAt || Date.now(),errKey:'',errVars:null,error:'' })
   if (!reconnect) { it.cancelRequested = false; it.phase = 'transcript' }
   qEmit()
   const onStage = (pct,key,vars,st) => {
@@ -2266,9 +2336,9 @@ ${spec}${respondIn()}`
   } catch(e) {
     const cancelled = !pluginDisposed && (e.aborted || (it.controller?.signal.aborted && it.errKey==='canceled'))
     const terminal = cancelled || e.engineTerminal
-    Object.assign(it,{status:terminal ? 'error':'interrupted',errKey:cancelled ? 'canceled':'',error:cancelled ? '':String(e?.message || e),endedAt:terminal ? Date.now():0})
+    Object.assign(it,{status:terminal ? 'error':'interrupted',errKey:cancelled ? 'canceled':(e?.errKey || ''),errVars:cancelled ? null:(e?.errVars || null),error:cancelled ? '':String(e?.message || e),endedAt:terminal ? Date.now():0})
     it.needLogin = !cancelled && e.loginWall ? 'bilibili' : ''
-    logEvent(it,terminal ? 'failed':'disconnected',{message:it.error,cancelled}); qEmit()
+    logEvent(it,terminal ? 'failed':'disconnected',{message:it.error,cancelled,...(e?.engineRaw && e.engineRaw !== it.error ? {raw:String(e.engineRaw)} : {})}); qEmit()
   } finally { it.controller=null; await persistRuntime(true) }
 }
 
@@ -4065,7 +4135,7 @@ const offLocaleTop = ctx.subscribeLocale ? ctx.subscribeLocale(() => {
 }) : null
 
 if (globalThis.__BLUEBIRD_TEST__) {
-  Object.assign(globalThis.__BLUEBIRD_TEST__, { mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, savedState, savedBytes, compactTaskLogs, sizeRefusal, appendLog, LOG_STREAM_KEEP, SAVE_BUDGET, getSaveBudget: () => saveBudget, setSaveBudget: (n) => { saveBudget = n; refusedBytes = Infinity }, spillBodies, sweepBodies, retireBodies, adoptStrayBodies, getRuntime: () => runtime, ensureBody, restoreBody, readBody, bodyLean, bodyPending, bodyError, bodyPathOk, splitParts, strHash, retryTask, hasImportText, SPILL_MIN, PART_CHARS, BODY_GRACE_MS, getBodyKnown: () => bodyKnown, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
+  Object.assign(globalThis.__BLUEBIRD_TEST__, { PLUGIN_VERSION, engineDetail, readableError, resolveModelId, mutateIndex, pageTask, isPageTask, dropRepeatedTitle, saveEntry, upgradeStorage, qRun, runtimeReady, persistRuntime, taskSnapshot, savedState, savedBytes, compactTaskLogs, sizeRefusal, appendLog, LOG_STREAM_KEEP, SAVE_BUDGET, getSaveBudget: () => saveBudget, setSaveBudget: (n) => { saveBudget = n; refusedBytes = Infinity }, spillBodies, sweepBodies, retireBodies, adoptStrayBodies, getRuntime: () => runtime, ensureBody, restoreBody, readBody, bodyLean, bodyPending, bodyError, bodyPathOk, splitParts, strHash, retryTask, hasImportText, SPILL_MIN, PART_CHARS, BODY_GRACE_MS, getBodyKnown: () => bodyKnown, redact, logEvent, logExport, logText, taskInstructions, qReconnect, streamRun, legacyData, useLegacyFolder, citationSeconds, parseTimeReference, legacyTimeReference, archivedMediaName, entryForNote, timestampEditorExtension, requestTimestamp, playbackTargets, playbackScope, hasSpeech, transcriptPrompt, mediaLevel, maxFileMb, fmtBytes, assetKind, embeddedAssets, mediaGroups })
   Object.assign(globalThis.__BLUEBIRD_TEST__, { isLoginWall, isBiliHost, isLocalEngine, relDate, bareUrl, needsYou, isRunning, queue, bus, inline, renderMarkdown, linkifyTimestamps, safeHref, deriveTitle, sanitizeFileName, today, parsePlatform, isMusic, openNotePath, stripPreamble, mediaSaveDir, assetVaultRel, archivedAssetUrl, getCfg, engineError, engineHeaders, scriptMode, scriptTask, runAgent, asrTranscribeFile, saveLink, loadEntry, readIndex, httpLink, bookmarkDetailMarkup, extractUrl, isSupported, parseAgentOutput, fmtTime, parseTs, toSRT, toTXT, toObsidian, onColorOf, readableOn, contrast, folderRoot, stageOf, stageText, countWords, wordState, STEPS, queue, qAdd, qCancel, qRemove, qClearDone, qStageText, qErrText, snapshotStage, restoreStage, ensureWorkFolder, MSG, L, t, badge, platLabel, tplLabel, detailLabel, fmtDate, mirrorLinkMode, MODE_FILE })
 }
 

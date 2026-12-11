@@ -1,3 +1,12 @@
+## 2.5.3 — 2026-12-11
+
+- When a task fails, the reason now reads as a sentence in your interface language instead of the engine's raw JSON. Known refusals get their own wording; for others Bluebird shows the engine's message. The raw response stays in the task log. Tasks that failed this way under older versions read the same way.
+- If no model has been chosen and the host hasn't filled one in yet, Bluebird asks the host again, then the engine's model list for its default, then uses the model Tangu chat is on. If none of these give a model, the task fails right away with a message saying to try again or choose a model in Settings, instead of sending a request the engine would turn down ("session_id and model_id are required").
+- The run log records the plugin's real version (it said 2.3.0).
+- 任务失败时，原因改成按界面语言显示的一句话，不再直接显示引擎回的 JSON 原文。已知的拒绝原因有专门的说法，其余显示引擎给的那句；原文留在任务日志里。旧版本里这样失败的任务也一样显示成人话。
+- 没选过模型、宿主也还没补上缺省模型时，青鸟先再问一次宿主，再向引擎的模型目录要缺省，再用 Tangu 聊天当前的模型。都取不到时任务直接失败，提示稍后重试或先在设置里选一个模型，不再发出会被引擎拒掉的请求（「session_id and model_id are required」）。
+- 运行日志里的插件版本号改成真实版本（原来写死成 2.3.0）。
+
 ## 2.5.2 — 2026-12-08
 
 - On the web page and other hosts with a 1 MB limit on plugin data, a task whose own text is larger than that (an imported subtitle file of up to 5 MB, a long result that was not saved as a note) is now kept. Bluebird stores such text apart and keeps only a pointer in its saved data: in the plugin data folder where the host has one (desktop, the phone app), otherwise in the task's vault under the work folder's hidden `.bluebird/tasks/` folder, in pieces under 1 MB.
