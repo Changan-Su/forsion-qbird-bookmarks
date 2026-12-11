@@ -1442,6 +1442,12 @@ A.match(T.transcriptPrompt({text:'hello',segments:[]},'Post body'),/Organize thi
       task=await runTask('00000000-0000-4000-8000-0000000000f'+(name==='http'?3:4))
       A.equal(posts().length,1,name);A.equal(JSON.parse(posts()[0].options.body).model_id,undefined,name);A.equal(task.status,'completed',name)
     }
+    // A shell-less multi-account engine (public island visitors) has no default of its own: catalog unreachable → no request either.
+    globalThis.window.tangu.executionCapabilities={host:false,pluginScripts:true}
+    calls=[];catalog='throw'
+    task=await runTask('00000000-0000-4000-8000-0000000000fa')
+    A.equal(posts().length,0,'no empty request on a multi-account engine');A.equal(task.errKey,'errNoModel')
+    globalThis.window.tangu.executionCapabilities={host:true}
     // …and if the engine has none either, its refusal reads as the same sentence.
     calls=[];catalog='throw';start={status:400,body:JSON.stringify({detail:'session_id and model_id are required'})}
     task=await runTask('00000000-0000-4000-8000-0000000000f9')

@@ -1129,7 +1129,8 @@ function settleWithin(promise, ms, signal) {
 /** 建 run 要带的模型。连接配置里没有时(多账号引擎、页面还没取到模型目录),依次问:宿主再读一次配置(同一引擎、同一账号)→
  *  引擎模型目录的缺省(就是引擎自己会兜的那个)→ Tangu 当前聊天用的模型。只用于这一次 run,不写回宿主配置。
  *  返回:模型 id;`null` = 目录答了、确实没有缺省,也没有别的来源(发了也是 400,调用方不发);
- *  `''` = 目录这一下取不到,说不准引擎自己有没有缺省 —— 照旧不带 model_id 发,让引擎定(引擎没有就回 400,同样落成 errNoModel)。 */
+ *  `''` = 目录这一下取不到、引擎有 shell(桌面 / 本机 Unit 的单账号引擎,多半自带缺省)—— 照旧不带 model_id 发,让引擎定
+ *  (引擎没有就回 400,同样落成 errNoModel)。没有 shell 的多账号引擎(公共岛访客)没有自己的缺省,目录取不到也按 `null` 处理,不发空请求。 */
 async function resolveModelId(cfg, signal, task) {
   if (cfg.modelId) return cfg.modelId
   const stop = () => { if (signal?.aborted || task?.cancelRequested) throw cancelledError() }
@@ -1148,7 +1149,7 @@ async function resolveModelId(cfg, signal, task) {
   } catch { answered = false }
   stop()
   try { const m = ctx.tangu?.activeModel?.(); if (m && typeof m.id === 'string' && m.id) return m.id } catch { /* 非 Tangu 宿主没有这一截 */ }
-  return answered ? null : ''
+  return answered || scriptMode(cfg) ? null : ''
 }
 /** secretEnv:只给本次 run 的 run_bash 子进程(引擎 secret_env,不落库、不进提示词);旧引擎不认这个字段,等于不带。 */
 async function runAgent(cfg, sessionId, message, onTick, signal, onStage, task, resumeId, secretEnv) {
