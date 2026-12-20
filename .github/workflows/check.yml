@@ -15,5 +15,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: node verify.mjs
+      - run: node --test member/*.test.mjs
       - run: python3 -m unittest discover -s tests
       - run: bash -n install.sh
